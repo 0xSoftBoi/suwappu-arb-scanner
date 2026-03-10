@@ -1,0 +1,34 @@
+{
+  "name": "suwappu-arb-scanner",
+  "version": "1.0.0",
+  "description": "Cross-chain arbitrage opportunity scanner using Suwappu DEX",
+  "type": "module",
+  "bin": {
+    "suwappu-arb": "src/index.ts"
+  },
+  "scripts": {
+    "scan": "bun src/index.ts scan",
+    "watch": "bun src/index.ts watch",
+    "tokens": "bun src/index.ts tokens",
+    "typecheck": "tsc --noEmit"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/0xSoftBoi/suwappu-arb-scanner"
+  },
+  "homepage": "https://github.com/0xSoftBoi/suwappu-arb-scanner#readme",
+  "keywords": ["suwappu", "arbitrage", "scanner", "defi", "cross-chain", "prices"],
+  "author": "Suwappu",
+  "dependencies": {
+    "@suwappu/sdk": "^0.5.0",
+    "chalk": "^5.3.0",
+    "cli-table3": "^0.6.5",
+    "commander": "^12.0.0",
+    "ora": "^8.0.0"
+  },
+  "devDependencies": {
+    "bun-types": "^1.3.10",
+    "typescript": "^5.6.0"
+  },
+  "license": "MIT"
+}
