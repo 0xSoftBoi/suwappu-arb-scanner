@@ -4,7 +4,7 @@ import chalk from "chalk";
 import ora from "ora";
 import { loadConfig } from "./config.js";
 import { scanAll, findOpportunities } from "./scanner.js";
-import { consoleReport, webhookReport } from "./reporter.js";
+import { consoleReport, webhookReport, validateWebhookUrl } from "./reporter.js";
 import { DEFAULT_TOKENS, DEFAULT_CHAINS } from "./tokens.js";
 import { createClient } from "@suwappu/sdk";
 
@@ -26,6 +26,16 @@ program
     const config = loadConfig();
     const client = createClient({ apiKey: config.apiKey });
     const minProfit = parseFloat(opts.minProfit);
+
+    if (minProfit <= 0) {
+      console.error('--min-profit must be positive');
+      process.exit(1);
+    }
+
+    if (opts.webhook) {
+      validateWebhookUrl(opts.webhook);
+    }
+
     const chains = opts.chains?.split(",") ?? DEFAULT_CHAINS;
     const tokens = opts.tokens?.split(",") ?? DEFAULT_TOKENS;
 
@@ -54,6 +64,16 @@ program
     const client = createClient({ apiKey: config.apiKey });
     const interval = parseInt(opts.interval, 10) * 1000;
     const minProfit = parseFloat(opts.minProfit);
+
+    if (minProfit <= 0) {
+      console.error('--min-profit must be positive');
+      process.exit(1);
+    }
+
+    if (opts.webhook) {
+      validateWebhookUrl(opts.webhook);
+    }
+
     const chains = opts.chains?.split(",") ?? DEFAULT_CHAINS;
     const tokens = opts.tokens?.split(",") ?? DEFAULT_TOKENS;
 

@@ -2,6 +2,19 @@ import chalk from "chalk";
 import Table from "cli-table3";
 import type { Opportunity } from "./scanner.js";
 
+export function validateWebhookUrl(url: string): void {
+  const parsed = new URL(url); // throws if invalid
+  if (!['https:', 'http:'].includes(parsed.protocol)) {
+    throw new Error('Webhook URL must use http or https');
+  }
+  const hostname = parsed.hostname;
+  // Block private/internal IPs
+  const privateRanges = [/^127\./, /^10\./, /^172\.(1[6-9]|2\d|3[01])\./, /^192\.168\./, /^169\.254\./];
+  if (privateRanges.some(r => r.test(hostname)) || hostname === 'localhost') {
+    throw new Error(`Webhook URL hostname ${hostname} is not allowed (private IP)`);
+  }
+}
+
 export function consoleReport(opportunities: Opportunity[]): void {
   if (opportunities.length === 0) {
     console.log(chalk.dim("No arbitrage opportunities found."));
