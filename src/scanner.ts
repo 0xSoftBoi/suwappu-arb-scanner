@@ -1,4 +1,4 @@
-import type { SuwappuClient } from "@suwappu/sdk";
+import type { PriceReader } from "./suwappu.js";
 
 export interface PriceResult {
   token: string;
@@ -13,47 +13,40 @@ export interface Opportunity {
   buyPrice: number;
   sellPrice: number;
   spreadPct: number;
-  estimatedProfit: number;
+  grossSpreadPerUnit: number;
 }
 
 export async function scanPair(
   token: string,
   chains: string[],
-  client: SuwappuClient
+  prices: PriceReader
 ): Promise<PriceResult[]> {
-  const results: PriceResult[] = [];
+  const settled = await Promise.all(
+    chains.map(async (chain) => {
+      try {
+        return {
+          token,
+          chain,
+          price: await prices.getPrice(token, chain),
+        };
+      } catch {
+        return null;
+      }
+    })
+  );
 
-  const promises = chains.map(async (chain) => {
-    try {
-      const priceData = await client.getPrices(token, chain);
-      return {
-        token,
-        chain,
-        price: parseFloat(String(priceData.price ?? priceData.usd ?? 0)),
-      };
-    } catch {
-      return null;
-    }
-  });
-
-  const settled = await Promise.all(promises);
-  for (const r of settled) {
-    if (r && r.price > 0) results.push(r);
-  }
-
-  return results;
+  return settled.filter((result): result is PriceResult => result !== null && result.price > 0);
 }
 
 export async function scanAll(
   tokens: string[],
   chains: string[],
-  client: SuwappuClient
+  prices: PriceReader
 ): Promise<PriceResult[]> {
   const all: PriceResult[] = [];
 
   for (const token of tokens) {
-    const prices = await scanPair(token, chains, client);
-    all.push(...prices);
+    all.push(...(await scanPair(token, chains, prices)));
   }
 
   return all;
@@ -61,14 +54,14 @@ export async function scanAll(
 
 export function findOpportunities(
   results: PriceResult[],
-  minProfit: number
+  minSpreadPct: number
 ): Opportunity[] {
   const byToken = new Map<string, PriceResult[]>();
 
-  for (const r of results) {
-    const existing = byToken.get(r.token) ?? [];
-    existing.push(r);
-    byToken.set(r.token, existing);
+  for (const result of results) {
+    const existing = byToken.get(result.token) ?? [];
+    existing.push(result);
+    byToken.set(result.token, existing);
   }
 
   const opportunities: Opportunity[] = [];
@@ -80,11 +73,11 @@ export function findOpportunities(
       for (let j = i + 1; j < prices.length; j++) {
         const a = prices[i];
         const b = prices[j];
-
         const [buy, sell] = a.price < b.price ? [a, b] : [b, a];
-        const spreadPct = ((sell.price - buy.price) / buy.price) * 100;
+        const grossSpreadPerUnit = sell.price - buy.price;
+        const spreadPct = (grossSpreadPerUnit / buy.price) * 100;
 
-        if (spreadPct >= minProfit) {
+        if (spreadPct >= minSpreadPct) {
           opportunities.push({
             token,
             buyChain: buy.chain,
@@ -92,7 +85,7 @@ export function findOpportunities(
             buyPrice: buy.price,
             sellPrice: sell.price,
             spreadPct,
-            estimatedProfit: sell.price - buy.price,
+            grossSpreadPerUnit,
           });
         }
       }
