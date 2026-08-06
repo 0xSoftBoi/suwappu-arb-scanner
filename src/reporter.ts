@@ -3,21 +3,28 @@ import Table from "cli-table3";
 import type { Opportunity } from "./scanner.js";
 
 export function validateWebhookUrl(url: string): void {
-  const parsed = new URL(url); // throws if invalid
-  if (!['https:', 'http:'].includes(parsed.protocol)) {
-    throw new Error('Webhook URL must use http or https');
+  const parsed = new URL(url);
+  if (!["https:", "http:"].includes(parsed.protocol)) {
+    throw new Error("Webhook URL must use http or https");
   }
+
   const hostname = parsed.hostname;
-  // Block private/internal IPs
-  const privateRanges = [/^127\./, /^10\./, /^172\.(1[6-9]|2\d|3[01])\./, /^192\.168\./, /^169\.254\./];
-  if (privateRanges.some(r => r.test(hostname)) || hostname === 'localhost') {
+  const privateRanges = [
+    /^127\./,
+    /^10\./,
+    /^172\.(1[6-9]|2\d|3[01])\./,
+    /^192\.168\./,
+    /^169\.254\./,
+  ];
+
+  if (privateRanges.some((range) => range.test(hostname)) || hostname === "localhost") {
     throw new Error(`Webhook URL hostname ${hostname} is not allowed (private IP)`);
   }
 }
 
 export function consoleReport(opportunities: Opportunity[]): void {
   if (opportunities.length === 0) {
-    console.log(chalk.dim("No arbitrage opportunities found."));
+    console.log(chalk.dim("No cross-chain spread candidates found."));
     return;
   }
 
@@ -29,29 +36,38 @@ export function consoleReport(opportunities: Opportunity[]): void {
       chalk.bold("Buy Price"),
       chalk.bold("Sell Price"),
       chalk.bold("Spread"),
-      chalk.bold("Profit/unit"),
+      chalk.bold("Gross/unit"),
     ],
     style: { head: [], border: [] },
   });
 
-  for (const opp of opportunities) {
+  for (const opportunity of opportunities) {
     const color =
-      opp.spreadPct > 1 ? chalk.green : opp.spreadPct > 0.5 ? chalk.yellow : chalk.white;
+      opportunity.spreadPct > 1
+        ? chalk.green
+        : opportunity.spreadPct > 0.5
+          ? chalk.yellow
+          : chalk.white;
 
     table.push([
-      opp.token,
-      opp.buyChain,
-      opp.sellChain,
-      `$${opp.buyPrice.toFixed(4)}`,
-      `$${opp.sellPrice.toFixed(4)}`,
-      color(`${opp.spreadPct.toFixed(2)}%`),
-      color(`$${opp.estimatedProfit.toFixed(4)}`),
+      opportunity.token,
+      opportunity.buyChain,
+      opportunity.sellChain,
+      `$${opportunity.buyPrice.toFixed(4)}`,
+      `$${opportunity.sellPrice.toFixed(4)}`,
+      color(`${opportunity.spreadPct.toFixed(2)}%`),
+      color(`$${opportunity.grossSpreadPerUnit.toFixed(4)}`),
     ]);
   }
 
-  console.log(`\n${chalk.bold("Arbitrage Opportunities")} (${new Date().toLocaleTimeString()})`);
+  console.log(
+    `\n${chalk.bold("Cross-chain Spread Candidates")} (${new Date().toLocaleTimeString()})`
+  );
   console.log(table.toString());
-  console.log(chalk.dim(`Found ${opportunities.length} opportunities\n`));
+  console.log(chalk.dim(`Found ${opportunities.length} candidates\n`));
+  console.log(
+    chalk.dim("Gross spreads do not include gas, bridge costs, swap slippage, fees, or execution risk.")
+  );
 }
 
 export async function webhookReport(
@@ -65,16 +81,16 @@ export async function webhookReport(
       body: JSON.stringify({
         timestamp: new Date().toISOString(),
         count: opportunities.length,
-        opportunities: opportunities.map((o) => ({
-          token: o.token,
-          buyChain: o.buyChain,
-          sellChain: o.sellChain,
-          spreadPct: o.spreadPct,
-          estimatedProfit: o.estimatedProfit,
+        opportunities: opportunities.map((opportunity) => ({
+          token: opportunity.token,
+          buyChain: opportunity.buyChain,
+          sellChain: opportunity.sellChain,
+          spreadPct: opportunity.spreadPct,
+          grossSpreadPerUnit: opportunity.grossSpreadPerUnit,
         })),
       }),
     });
-  } catch (err) {
-    console.error(chalk.red(`Webhook failed: ${err}`));
+  } catch (error) {
+    console.error(chalk.red(`Webhook failed: ${error}`));
   }
 }
