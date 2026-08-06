@@ -6,7 +6,7 @@
 [![TypeScript](https://img.shields.io/badge/TypeScript-5.6-blue.svg)](https://www.typescriptlang.org)
 [![Suwappu SDK](https://img.shields.io/badge/Suwappu_SDK-0.5.0-purple.svg)](https://www.npmjs.com/package/@suwappu/sdk)
 
-Find price discrepancies for tokens across 15 blockchain networks in real-time. Read-only — the scanner reports opportunities but does not execute trades.
+Find price discrepancies for tokens across 14 blockchain networks in real-time. Read-only — the scanner reports opportunities but does not execute trades.
 
 ---
 
