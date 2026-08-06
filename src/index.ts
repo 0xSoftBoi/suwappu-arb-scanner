@@ -6,31 +6,35 @@ import { loadConfig } from "./config.js";
 import { scanAll, findOpportunities } from "./scanner.js";
 import { consoleReport, webhookReport, validateWebhookUrl } from "./reporter.js";
 import { DEFAULT_TOKENS, DEFAULT_CHAINS } from "./tokens.js";
-import { createClient } from "@suwappu/sdk";
+import { SuwappuPriceReader } from "./suwappu.js";
 
 const program = new Command();
 
 program
   .name("suwappu-arb")
-  .description("Cross-chain arbitrage opportunity scanner using Suwappu DEX")
+  .description("Read-only cross-chain gross-spread scanner using Suwappu")
   .version("1.0.0");
+
+function spreadThreshold(opts: { minSpread?: string; minProfit?: string }): number {
+  const value = Number.parseFloat(opts.minProfit ?? opts.minSpread ?? "0.5");
+  if (!Number.isFinite(value) || value <= 0) {
+    throw new Error("--min-spread must be a positive number");
+  }
+  return value;
+}
 
 program
   .command("scan")
-  .description("One-time scan for arbitrage opportunities")
-  .option("--min-profit <pct>", "Minimum profit %", "0.5")
+  .description("One-time scan for cross-chain price discrepancies")
+  .option("--min-spread <pct>", "Minimum gross spread %", "0.5")
+  .option("--min-profit <pct>", "Deprecated alias for --min-spread")
   .option("--chains <chains>", "Chains to scan (comma-separated)")
   .option("--tokens <tokens>", "Tokens to scan (comma-separated)")
   .option("--webhook <url>", "Webhook URL for notifications")
   .action(async (opts) => {
     const config = loadConfig();
-    const client = createClient({ apiKey: config.apiKey });
-    const minProfit = parseFloat(opts.minProfit);
-
-    if (minProfit <= 0) {
-      console.error('--min-profit must be positive');
-      process.exit(1);
-    }
+    const prices = new SuwappuPriceReader(config.apiKey);
+    const minSpread = spreadThreshold(opts);
 
     if (opts.webhook) {
       validateWebhookUrl(opts.webhook);
@@ -40,10 +44,10 @@ program
     const tokens = opts.tokens?.split(",") ?? DEFAULT_TOKENS;
 
     const spinner = ora(`Scanning ${tokens.length} tokens across ${chains.length} chains...`).start();
-    const results = await scanAll(tokens, chains, client);
+    const results = await scanAll(tokens, chains, prices);
     spinner.stop();
 
-    const opportunities = findOpportunities(results, minProfit);
+    const opportunities = findOpportunities(results, minSpread);
     consoleReport(opportunities);
 
     if (opts.webhook && opportunities.length > 0) {
@@ -53,21 +57,21 @@ program
 
 program
   .command("watch")
-  .description("Continuously monitor for arbitrage opportunities")
+  .description("Continuously monitor cross-chain price discrepancies")
   .option("--interval <seconds>", "Scan interval in seconds", "60")
-  .option("--min-profit <pct>", "Minimum profit %", "0.5")
+  .option("--min-spread <pct>", "Minimum gross spread %", "0.5")
+  .option("--min-profit <pct>", "Deprecated alias for --min-spread")
   .option("--chains <chains>", "Chains to scan (comma-separated)")
   .option("--tokens <tokens>", "Tokens to scan (comma-separated)")
   .option("--webhook <url>", "Webhook URL for notifications")
   .action(async (opts) => {
     const config = loadConfig();
-    const client = createClient({ apiKey: config.apiKey });
-    const interval = parseInt(opts.interval, 10) * 1000;
-    const minProfit = parseFloat(opts.minProfit);
+    const prices = new SuwappuPriceReader(config.apiKey);
+    const intervalSeconds = Number.parseInt(opts.interval, 10);
+    const minSpread = spreadThreshold(opts);
 
-    if (minProfit <= 0) {
-      console.error('--min-profit must be positive');
-      process.exit(1);
+    if (!Number.isFinite(intervalSeconds) || intervalSeconds <= 0) {
+      throw new Error("--interval must be a positive number of seconds");
     }
 
     if (opts.webhook) {
@@ -80,13 +84,13 @@ program
     console.log(chalk.bold("Arb Scanner — Watch Mode"));
     console.log(`  Tokens: ${tokens.join(", ")}`);
     console.log(`  Chains: ${chains.join(", ")}`);
-    console.log(`  Min profit: ${minProfit}%`);
-    console.log(`  Interval: ${opts.interval}s`);
+    console.log(`  Min gross spread: ${minSpread}%`);
+    console.log(`  Interval: ${intervalSeconds}s`);
     console.log(chalk.dim("\nPress Ctrl+C to stop.\n"));
 
     const scan = async () => {
-      const results = await scanAll(tokens, chains, client);
-      const opportunities = findOpportunities(results, minProfit);
+      const results = await scanAll(tokens, chains, prices);
+      const opportunities = findOpportunities(results, minSpread);
 
       if (opportunities.length > 0) {
         consoleReport(opportunities);
@@ -94,12 +98,16 @@ program
           await webhookReport(opportunities, opts.webhook);
         }
       } else {
-        console.log(chalk.dim(`[${new Date().toLocaleTimeString()}] No opportunities above ${minProfit}%`));
+        console.log(
+          chalk.dim(
+            `[${new Date().toLocaleTimeString()}] No candidates above ${minSpread}% gross spread`
+          )
+        );
       }
     };
 
     await scan();
-    setInterval(scan, interval);
+    setInterval(() => void scan(), intervalSeconds * 1000);
     await new Promise(() => {});
   });
 
@@ -113,4 +121,7 @@ program
     console.log(`  ${DEFAULT_CHAINS.join(", ")}`);
   });
 
-program.parse();
+program.parseAsync().catch((error: unknown) => {
+  console.error(chalk.red(error instanceof Error ? error.message : String(error)));
+  process.exitCode = 1;
+});
