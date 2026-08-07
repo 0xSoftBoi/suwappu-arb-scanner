@@ -7,6 +7,8 @@ export interface ScannerConfig {
   quoteAmount: number;
   minEdgePct: number;
   maxCandidates: number;
+  maxQuoteCalls: number;
+  maxConcurrentQuotes: number;
 }
 
 export interface ScanError {
@@ -49,6 +51,8 @@ export interface ScanResult {
   quoteToken: string;
   quoteAmount: number;
   quoteRequests: number;
+  maxQuoteCalls: number;
+  maxConcurrentQuotes: number;
   assetsCovered: number;
   marketsAttempted: number;
   marketsCovered: number;
@@ -79,6 +83,27 @@ function median(values: number[]): number {
   return (sorted[middle - 1] + sorted[middle]) / 2;
 }
 
+async function mapWithConcurrency<T, R>(
+  values: T[],
+  concurrency: number,
+  work: (value: T) => Promise<R>,
+): Promise<R[]> {
+  const results = new Array<R>(values.length);
+  let nextIndex = 0;
+
+  async function worker(): Promise<void> {
+    while (nextIndex < values.length) {
+      const index = nextIndex;
+      nextIndex += 1;
+      results[index] = await work(values[index]);
+    }
+  }
+
+  const workerCount = Math.min(concurrency, values.length);
+  await Promise.all(Array.from({ length: workerCount }, () => worker()));
+  return results;
+}
+
 function normalizeConfig(config: ScannerConfig): ScannerConfig {
   const assets = [...new Set(config.assets.map((value) => value.trim().toUpperCase()).filter(Boolean))];
   const chains = [...new Set(config.chains.map((value) => value.trim().toLowerCase()).filter(Boolean))];
@@ -105,6 +130,23 @@ function normalizeConfig(config: ScannerConfig): ScannerConfig {
     throw new Error("maxCandidates must be an integer from 1 to 20");
   }
 
+  if (!Number.isInteger(config.maxQuoteCalls) || config.maxQuoteCalls < 1 || config.maxQuoteCalls > 10_000) {
+    throw new Error("maxQuoteCalls must be an integer from 1 to 10000");
+  }
+  if (
+    !Number.isInteger(config.maxConcurrentQuotes)
+    || config.maxConcurrentQuotes < 1
+    || config.maxConcurrentQuotes > 32
+  ) {
+    throw new Error("maxConcurrentQuotes must be an integer from 1 to 32");
+  }
+  const predictedMaximum = assets.length * chains.length * 2 + config.maxCandidates;
+  if (predictedMaximum > config.maxQuoteCalls) {
+    throw new Error(
+      `Configured scan can request up to ${predictedMaximum} quotes, exceeding maxQuoteCalls=${config.maxQuoteCalls}`,
+    );
+  }
+
   return { ...config, assets, chains, quoteToken };
 }
 
@@ -116,8 +158,10 @@ async function scanAsset(
 ): Promise<{ screens: InternalScreen[]; quoteRequests: number; covered: number }> {
   let quoteRequests = 0;
 
-  const buyResults = await Promise.all(
-    config.chains.map(async (chain) => {
+  const buyResults = await mapWithConcurrency(
+    config.chains,
+    config.maxConcurrentQuotes,
+    async (chain) => {
       quoteRequests += 1;
       try {
         const buy = await reader.getQuote({
@@ -131,7 +175,7 @@ async function scanAsset(
         errors.push({ asset, chain, leg: "buy", message: errorMessage(error) });
         return null;
       }
-    }),
+    },
   );
 
   const buys = buyResults.filter(
@@ -145,8 +189,10 @@ async function scanAsset(
   // execution/profit claim.
   const probeAssetAmount = median(buys.map(({ buy }) => buy.amountOut));
 
-  const sellResults = await Promise.all(
-    buys.map(async ({ chain, buy }) => {
+  const sellResults = await mapWithConcurrency(
+    buys,
+    config.maxConcurrentQuotes,
+    async ({ chain, buy }) => {
       quoteRequests += 1;
       try {
         const sellProbe = await reader.getQuote({
@@ -160,7 +206,7 @@ async function scanAsset(
         errors.push({ asset, chain, leg: "sell_probe", message: errorMessage(error) });
         return null;
       }
-    }),
+    },
   );
 
   const markets = sellResults.filter((value): value is ChainQuotes => value !== null);
@@ -278,11 +324,17 @@ export async function scanQuotes(
 
   opportunities.sort((a, b) => b.conservativeEdgePct - a.conservativeEdgePct);
 
+  if (quoteRequests > config.maxQuoteCalls) {
+    throw new Error(`Internal quote budget exceeded: ${quoteRequests} > ${config.maxQuoteCalls}`);
+  }
+
   return {
     observedAt: new Date().toISOString(),
     quoteToken: config.quoteToken,
     quoteAmount: config.quoteAmount,
     quoteRequests,
+    maxQuoteCalls: config.maxQuoteCalls,
+    maxConcurrentQuotes: config.maxConcurrentQuotes,
     assetsCovered,
     marketsAttempted: config.assets.length * config.chains.length,
     marketsCovered,

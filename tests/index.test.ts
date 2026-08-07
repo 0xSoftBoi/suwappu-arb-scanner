@@ -1,10 +1,12 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { parseUsd, SuwappuQuoteReader } from "../src/suwappu.js";
+import { operationTimeoutMs, parseUsd, SuwappuQuoteReader } from "../src/suwappu.js";
 
 const originalFetch = globalThis.fetch;
 
 afterEach(() => {
   globalThis.fetch = originalFetch;
+  delete process.env.SUWAPPU_OPERATION_TIMEOUT_MS;
+  delete process.env.SUWAPPU_API_EVENTS;
 });
 
 function quoteResponse(overrides: Record<string, unknown> = {}) {
@@ -88,6 +90,27 @@ describe("SuwappuQuoteReader", () => {
     await expect(
       reader.getQuote({ fromToken: "USDC", toToken: "ETH", amount: 100, chain: "base" }),
     ).rejects.toThrow("amount_out_min exceeds amount_out");
+  });
+
+  test("does not include an upstream response body in HTTP errors", async () => {
+    globalThis.fetch = (async () =>
+      new Response("credential-looking-upstream-body", { status: 503 })) as unknown as typeof fetch;
+    const reader = new SuwappuQuoteReader("test", "https://api.test");
+    try {
+      await reader.getQuote({ fromToken: "USDC", toToken: "ETH", amount: 100, chain: "base" });
+      throw new Error("expected request to fail");
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      expect(message).toBe("Suwappu quote API error 503");
+      expect(message).not.toContain("credential-looking-upstream-body");
+    }
+  });
+
+  test("validates the operator-configured quote deadline", () => {
+    process.env.SUWAPPU_OPERATION_TIMEOUT_MS = "99";
+    expect(() => operationTimeoutMs()).toThrow("between 100 and 30000");
+    process.env.SUWAPPU_OPERATION_TIMEOUT_MS = "2500";
+    expect(operationTimeoutMs()).toBe(2500);
   });
 
   test("parses dollar-formatted cost fields without turning unknown values into zero", () => {
