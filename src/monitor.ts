@@ -210,7 +210,10 @@ export function updateMonitorState(
       lastSeenAt: observedAt,
       conservativeEdgePct: opportunity.conservativeEdgePct,
       expiresAt: new Date(opportunity.expiresAtMs).toISOString(),
-      ...(existing?.lastDeliveredAt ? { lastDeliveredAt: existing.lastDeliveredAt } : {}),
+      // A clean re-entry starts a new alert epoch. Carrying the previous
+      // epoch's delivery time would change the retry ID after a failed
+      // re-entry delivery and defeat downstream idempotency.
+      ...(!isEntry && existing?.lastDeliveredAt ? { lastDeliveredAt: existing.lastDeliveredAt } : {}),
     };
   }
 

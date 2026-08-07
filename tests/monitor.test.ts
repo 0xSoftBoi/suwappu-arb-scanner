@@ -165,6 +165,31 @@ describe("durable monitor state", () => {
     expect(retry.deliveryIds).toEqual(first.deliveryIds);
   });
 
+  test("keeps a failed re-entry delivery ID stable across the new active epoch", () => {
+    useTemporaryState();
+    const start = 1_800_000_000_000;
+    const cfg = config();
+    const first = updateMonitorState(result(start, [opportunity(start + 60_000)]), cfg, 900, start);
+    markAlertsDelivered(first.deliveryKeys, new Date(start).toISOString());
+    updateMonitorState(result(start + 1_000, []), cfg, 900, start + 1_000);
+
+    const reentry = updateMonitorState(
+      result(start + 2_000, [opportunity(start + 62_000)]),
+      cfg,
+      900,
+      start + 2_000,
+    );
+    const retry = updateMonitorState(
+      result(start + 3_000, [opportunity(start + 63_000)]),
+      cfg,
+      900,
+      start + 3_000,
+    );
+
+    expect(reentry.deliveryIds).toHaveLength(1);
+    expect(retry.deliveryIds).toEqual(reentry.deliveryIds);
+  });
+
   test("supports bounded cooldown re-alerts and bounded history", () => {
     useTemporaryState();
     process.env.SUWAPPU_ARB_HISTORY_LIMIT = "2";
