@@ -1,0 +1,14 @@
+services:
+  arb-scanner:
+    build: .
+    env_file: .env
+    environment:
+      SUWAPPU_ARB_STATE_DIR: /data
+    volumes:
+      - arb_state:/data
+    # A scan spends quote calls. Continuous watch/restart behavior must be an
+    # explicit operator decision instead of an accidental billing loop.
+    restart: "no"
+
+volumes:
+  arb_state:

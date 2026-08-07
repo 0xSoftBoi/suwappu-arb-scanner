@@ -1,3 +1,4 @@
+import { createHmac } from "node:crypto";
 import { isIP } from "node:net";
 import chalk from "chalk";
 import Table from "cli-table3";
@@ -63,6 +64,28 @@ export function validateWebhookUrl(url: string): void {
   if (parsed.username || parsed.password) {
     throw new Error("Webhook URL must not contain embedded credentials");
   }
+
+  const allowlistRaw = process.env.SUWAPPU_WEBHOOK_ALLOWED_HOSTS;
+  if (allowlistRaw !== undefined) {
+    const allowed = allowlistRaw
+      .split(",")
+      .map((value) => value.trim().replace(/\.$/, "").toLowerCase())
+      .filter(Boolean);
+    if (allowed.length === 0) {
+      throw new Error("SUWAPPU_WEBHOOK_ALLOWED_HOSTS is set but contains no hosts");
+    }
+    if (!allowed.includes(hostname)) {
+      throw new Error(`Webhook hostname ${hostname} is not in SUWAPPU_WEBHOOK_ALLOWED_HOSTS`);
+    }
+  }
+}
+
+function webhookTimeoutMs(): number {
+  const value = Number(process.env.SUWAPPU_WEBHOOK_TIMEOUT_MS ?? "10000");
+  if (!Number.isFinite(value) || value < 100 || value > 30_000) {
+    throw new Error("SUWAPPU_WEBHOOK_TIMEOUT_MS must be between 100 and 30000 milliseconds");
+  }
+  return value;
 }
 
 function money(value: number): string {
@@ -78,7 +101,7 @@ export function consoleReport(result: ScanResult): void {
   console.log(chalk.bold("\nSuwappu Quote-Qualified Arb Screen"));
   console.log(
     chalk.dim(
-      `${result.quoteAmount} ${result.quoteToken} notional · ${result.assetsCovered} asset(s) cross-chain covered · ${result.marketsCovered}/${result.marketsAttempted} markets covered · ${result.quoteRequests} quote calls`,
+      `${result.quoteAmount} ${result.quoteToken} notional · ${result.assetsCovered} asset(s) cross-chain covered · ${result.marketsCovered}/${result.marketsAttempted} markets covered · ${result.quoteRequests}/${result.maxQuoteCalls} quote calls · concurrency <=${result.maxConcurrentQuotes}`,
     ),
   );
 
@@ -137,14 +160,21 @@ export function consoleReport(result: ScanResult): void {
   );
 }
 
-export async function webhookReport(result: ScanResult, webhookUrl: string): Promise<void> {
+export interface WebhookDeliveryMetadata {
+  configFingerprint: string;
+  alertIds: string[];
+}
+
+export async function webhookReport(
+  result: ScanResult,
+  webhookUrl: string,
+  metadata?: WebhookDeliveryMetadata,
+): Promise<void> {
   validateWebhookUrl(webhookUrl);
-  const response = await fetch(webhookUrl, {
-    method: "POST",
-    redirect: "error",
-    signal: AbortSignal.timeout(10_000),
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
+  if (metadata && metadata.alertIds.length !== result.opportunities.length) {
+    throw new Error("Webhook delivery metadata must contain one alert ID per opportunity");
+  }
+  const body = JSON.stringify({
       schemaVersion: 1,
       type: "suwappu.arb.quote_candidate",
       mode: "read_only",
@@ -152,7 +182,10 @@ export async function webhookReport(result: ScanResult, webhookUrl: string): Pro
       quoteToken: result.quoteToken,
       quoteAmount: result.quoteAmount,
       quoteRequests: result.quoteRequests,
-      opportunities: result.opportunities.map((opportunity) => ({
+      maxQuoteCalls: result.maxQuoteCalls,
+      maxConcurrentQuotes: result.maxConcurrentQuotes,
+      opportunities: result.opportunities.map((opportunity, index) => ({
+        ...(metadata ? { alertId: metadata.alertIds[index] } : {}),
         asset: opportunity.asset,
         buyChain: opportunity.buyChain,
         sellChain: opportunity.sellChain,
@@ -171,8 +204,33 @@ export async function webhookReport(result: ScanResult, webhookUrl: string): Pro
         inventoryRebalancingModeled: false,
         executionPerformed: false,
       },
-    }),
-  });
+      ...(metadata ? { monitor: { configFingerprint: metadata.configFingerprint } } : {}),
+    });
+
+  const headers: Record<string, string> = { "Content-Type": "application/json" };
+  const secret = process.env.SUWAPPU_WEBHOOK_SECRET;
+  if (secret !== undefined) {
+    if (secret.length < 16) throw new Error("SUWAPPU_WEBHOOK_SECRET must be at least 16 characters");
+    const timestamp = Math.floor(Date.now() / 1_000).toString();
+    headers["X-Suwappu-Timestamp"] = timestamp;
+    headers["X-Suwappu-Signature"] = `sha256=${createHmac("sha256", secret)
+      .update(`${timestamp}.${body}`)
+      .digest("hex")}`;
+  }
+
+  let response: Response;
+  try {
+    response = await fetch(webhookUrl, {
+      method: "POST",
+      redirect: "error",
+      signal: AbortSignal.timeout(webhookTimeoutMs()),
+      headers,
+      body,
+    });
+  } catch (error) {
+    const timeout = error instanceof Error && ["TimeoutError", "AbortError"].includes(error.name);
+    throw new Error(`Webhook ${timeout ? "timed out" : "transport failed"}`);
+  }
 
   if (!response.ok) {
     throw new Error(`Webhook returned HTTP ${response.status}`);

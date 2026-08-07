@@ -1,33 +1,27 @@
 # Suwappu Arb Scanner
 
-A small, read-only TypeScript reference for screening **quoted** cross-chain price dislocations with [Suwappu](https://suwappu.bot).
+An operations-ready, **permanently read-only** cross-chain opportunity monitor built on short-lived [Suwappu](https://suwappu.bot) swap quotes.
 
-This is deliberately not a trading bot. It requests short-lived swap quotes, compares effective buy/sell prices, exactly re-quotes the best candidate legs, and reports conservative quoted economics. It never signs or broadcasts a transaction.
+It is designed to be useful as a standalone alerting product: exact quote qualification, durable candidate/history state, transition-aware delivery, bounded API spend/concurrency, machine-readable output, and hardened webhook/container operations. It never signs or broadcasts a transaction.
 
-## Why quote instead of polling USD prices?
+## What you can sell from this repo
 
-Suwappu's `GET /v1/agent/prices` endpoint is a useful CoinGecko-backed USD reference feed, but it is not chain-specific executable liquidity. Calling it once for Base and once for Arbitrum does not create a cross-chain market comparison.
+The narrow product is the point. A builder can offer saved market monitors, higher cadence, longer history, delivery integrations, team review, or an analyst/approval workspace **without custody or transaction authority**.
 
-This example uses the surface that actually answers the builder's question:
+The scanner gives that product four explicit contracts:
 
-```http
-POST /v1/agent/quote
-Authorization: Bearer suwappu_sk_...
-```
+| Contract | What 2.0 provides |
+|---|---|
+| Signal evidence | same-notional Suwappu quote matrix + exact conservative second-leg re-quote |
+| Alert quality | durable scanner-qualified state, entry/cooldown delivery, stable retry `alertId` |
+| Cost control | hard preflight quote-call budget + bounded simultaneous requests + failure backoff |
+| Operations | JSON/history surfaces, strict atomic state, one writer, HMAC/allowlisted webhooks, non-root container |
 
-For each configured asset it:
-
-1. Quotes `USDC -> asset` at the same notional on every chain.
-2. Uses a common notional-sized asset amount to quote `asset -> USDC` on every covered chain.
-3. Ranks cross-chain buy/sell combinations by effective quoted price.
-4. Re-quotes the best sell legs using the **buy quote's minimum output** as the exact sell input.
-5. Reports expected edge, minimum-output edge, reported gas/bridge estimates, quote TTL, and partial coverage.
-
-The result is a much stronger signal than a reference-price difference, but it is still a screen—not realized P&L.
+It does **not** provide an execution engine, order/fill lifecycle, inventory rebalancing, backtester, or profitability guarantee.
 
 ## Quick start
 
-Requires [Bun](https://bun.sh/) 1.3.14 or newer.
+Requires [Bun](https://bun.sh/) 1.3.14+.
 
 ```bash
 git clone https://github.com/0xSoftBoi/suwappu-arb-scanner.git
@@ -39,29 +33,36 @@ curl -X POST https://api.suwappu.bot/v1/agent/register \
   -d '{"name":"my-arb-monitor"}'
 
 export SUWAPPU_API_KEY=suwappu_sk_...
-bun run scan
+bun run scan -- --json
+bun run history -- --json
 ```
 
-The defaults screen `ETH/USDC` on Ethereum, Arbitrum, Base, and Optimism with a 100 USDC notional. Those defaults intentionally use the same pair on every chain.
-
-Try a different common asset or size:
+The defaults screen `ETH/USDC` on Ethereum, Arbitrum, Base, and Optimism at a 100 USDC notional. Try:
 
 ```bash
 bun run scan -- --assets WETH --chains ethereum,arbitrum,base,optimism,polygon --notional 500
-bun run scan -- --min-edge 0.25 --max-candidates 2
-bun run watch -- --interval 60 --webhook https://alerts.example.com/suwappu
+bun run scan -- --min-edge 0.25 --max-candidates 2 --max-quote-calls 50 --max-concurrent-quotes 4
+bun run watch -- --interval 60 --alert-cooldown 900 --webhook https://alerts.example.com/suwappu
 ```
 
-`--tokens` remains as a compatibility alias for `--assets`; `--min-spread` and `--min-profit` remain as aliases for `--min-edge`.
+`--tokens`, `--min-spread`, and `--min-profit` remain compatibility aliases.
 
-## What “qualified” means
+## Why quotes, not generic USD prices?
 
-Suppose a 100 USDC buy quote on Base has:
+The reference-price endpoint is useful for display, but it does not represent chain-specific executable liquidity. This monitor asks the contract that answers the actual routing question:
 
-- expected output: `0.0300 ETH`
-- minimum output after slippage: `0.0291 ETH`
+```http
+POST /v1/agent/quote
+Authorization: Bearer suwappu_sk_...
+```
 
-The first-pass matrix can identify another chain with a better effective sell price. Qualification then asks Suwappu for a fresh sell quote on that chain for exactly `0.0291 ETH`, not a made-up spot price.
+For each asset it:
+
+1. quotes `USDC -> asset` at the same notional on each configured chain;
+2. uses the median notional-sized asset output for inexpensive sell probes;
+3. ranks cross-chain buy/sell directions by effective quoted price;
+4. re-quotes at most `--max-candidates` sell legs using the **buy quote's minimum output** as exact input;
+5. promotes only candidates whose conservative edge clears the threshold, required gas estimates exist, and both quote legs have more than five seconds of TTL.
 
 The scanner reports:
 
@@ -70,82 +71,133 @@ expected edge      = expected USDC out - input USDC - estimated gas
 conservative edge  = minimum USDC out  - input USDC - estimated gas
 ```
 
-The `--min-edge` threshold applies to the conservative figure.
+Suwappu's routed token output already reflects route/platform fees, so the scanner does not subtract the separately reported route-fee field twice. USDC is intentionally fixed as the accounting token so token amounts and USD gas estimates share a practical unit.
 
-Suwappu's routed `amount_out` already reflects route/platform fees, so the scanner does **not** subtract the quote's reported route-fee field a second time. Gas is reported outside token output, so estimated gas for both legs is subtracted. This reference deliberately fixes the accounting token to USDC so the token amounts and USD gas estimate share a practical dollar unit; a product using a non-USD accounting asset needs an explicit live conversion before doing edge math. A candidate is **not promoted** if either leg is missing the EVM gas estimate, and quotes with 5 seconds or less of TTL remaining are also rejected. The webhook still includes the separately reported route-fee total for auditability.
+This remains a **screen**, not realized P&L.
 
-## The important assumption: pre-positioned inventory
+## The inventory assumption
 
-Two independent same-chain legs do **not** move the asset from the buy chain to the sell chain. A candidate therefore assumes you already have the required inventory on both chains, or that a separate inventory/rebalancing workflow exists.
+The two quotes are independent same-chain legs. They do not teleport the bought asset from the buy chain to the sell chain. A candidate assumes pre-positioned inventory or a separate inventory workflow.
 
-Not modeled here:
+Not modeled:
 
-- inventory funding and rebalancing cost,
-- bridge/transfer latency between independent legs,
-- MEV and adverse selection,
-- quote expiry between observation and submission,
-- partial fills or one-leg failure,
-- realized gas and final fill amounts,
-- capital cost and inventory drift.
+- inventory funding/rebalancing cost and capital cost;
+- bridge/transfer latency between independent legs;
+- MEV/adverse selection and quote expiry during execution;
+- partial fills or one-leg failure;
+- realized gas, final fills, or post-trade inventory drift.
 
-Do not call the displayed number “profit.” Re-quote against the intended wallet, simulate both legs, define a one-leg failure/unwind policy, and reconcile final fills before doing accounting.
+If a separate product eventually executes, fetch fresh wallet-bound quotes, simulate both intended legs, apply explicit risk/approval policy, persist intent/idempotency before submission, define the one-leg failure/unwind policy, and reconcile final outcomes before calculating P&L.
 
 ## Commands
 
-| Command | Purpose |
-|---|---|
-| `bun run scan` | One quote screen; exact-qualify top candidates |
-| `bun run watch` | Repeat scans sequentially; never overlap in-flight scans |
-| `bun run markets` | Show the default asset/quote market and chains |
+| Command | Purpose | API work |
+|---|---|---:|
+| `bun run scan` | one bounded scan + durable monitor update | yes |
+| `bun run watch` | sequential scans with post-scan cadence/backoff | yes, recurring |
+| `bun run history` | recent durable scan records | no |
+| `bun run markets` | default market/chains | no |
 
-Useful flags:
+Important scan/watch flags:
 
 | Flag | Meaning | Default |
-|---|---|---|
-| `--min-edge <pct>` | Minimum conservative quoted edge | `0.5` |
-| `--notional <amount>` | Quote-token input for the buy leg | `100` |
-| `--assets <list>` | Comma-separated assets | `ETH` |
-| `--chains <list>` | Chain keys to compare | ETH/USDC-compatible EVM defaults |
-| `--max-candidates <n>` | First-pass candidates to exact-qualify | `3` |
-| `--interval <sec>` | Watch interval between scan starts | `60` |
-| `--webhook <url>` | HTTPS delivery for qualified candidates | — |
+|---|---|---:|
+| `--min-edge <pct>` | minimum conservative quoted edge | `0.5` |
+| `--notional <amount>` | USDC buy-leg input | `100` |
+| `--max-candidates <n>` | directions exact-qualified after first pass | `3` |
+| `--max-quote-calls <n>` | worst-case calls allowed before the scan starts | `100` |
+| `--max-concurrent-quotes <n>` | simultaneous quote requests | `8` |
+| `--alert-cooldown <sec>` | repeat delivery for continuously active candidate; `0` = transitions only | `900` |
+| `--json` | one machine-readable scan record | off |
+| `--fail-on-degraded` | exit non-zero after recording/output when any quote failed | off |
+| `--interval <sec>` | watch cooldown after a completed scan | `60` |
+| `--webhook <url>` | HTTPS delivery for due candidates | — |
 
-`watch` waits for a scan to finish before scheduling the next one. Slow upstream quotes therefore cannot create overlapping request storms.
+`watch` never overlaps its own scans. The persistent monitor lock also refuses a second process sharing the same state directory before it can spend another quote burst. Consecutive full scan failures back off to as much as 8× the configured interval.
 
-## API usage and unit economics
+## Durable monitor semantics
 
-Quotes are real API work. For `N` covered chains and `K` exact qualifications, one asset uses at most:
+State defaults to `~/.suwappu-arb-scanner` (`SUWAPPU_ARB_STATE_DIR` overrides it). JSON is validated fail-closed and written with a fsync + atomic rename. History is bounded to 5,000 scans by default.
 
-```text
-quote calls per scan = 2N + K
+A candidate is *scanner-qualified state*, not market truth:
+
+- an error-free scan can transition an absent candidate inactive;
+- a degraded scan does **not** infer decay from missing coverage;
+- entry or cooldown makes an alert due;
+- a successful HTTP 2xx marks it delivered;
+- a failed/unknown delivery is retried with the same `alertId`, letting the receiver deduplicate it.
+
+The config fingerprint binds candidate/history state to normalized assets, chains, notional, threshold, qualification cap, quote budget, and concurrency policy.
+
+Example `scan --json` envelope:
+
+```json
+{
+  "schemaVersion": 1,
+  "type": "suwappu.arb.scan",
+  "mode": "read_only",
+  "quoteRequests": 11,
+  "maxQuoteCalls": 100,
+  "maxConcurrentQuotes": 8,
+  "monitor": {
+    "configFingerprint": "93b0…",
+    "active": 1,
+    "entered": 1,
+    "becameInactive": 0,
+    "deliveryCandidates": 1
+  }
+}
 ```
 
-The default (`N=4`, `K<=3`) is at most **11 quote calls per scan per asset**. In Suwappu's current billing model, a quote is a one-credit operation when free-tier metering is enabled; paid/bypass tiers behave differently. Read the live values from `GET /v1/agent/billing` instead of baking a dollar assumption into your product.
+## API budget and unit economics
 
-This matters commercially. A monitor that polls every few seconds can spend more on data/quotes than a customer is worth. Price your product from measured API usage, alert/storage/infra cost, support, and payment fees—not from hypothetical trading returns. See [BUILDING_A_PRODUCT.md](BUILDING_A_PRODUCT.md) for the product and margin model.
+For `A` assets, `N` chains, and at most `K` exact qualifications:
 
-## Webhook contract
+```text
+worst-case quote calls/scan = 2 × A × N + K
+```
 
-Webhooks are emitted only when at least one candidate passes exact qualification. They are explicitly labeled read-only:
+The configuration is rejected **before the first request** if that value exceeds `--max-quote-calls`. Simultaneous quote work is a separate bound via `--max-concurrent-quotes`.
+
+For the default one asset/four chains/three qualifications, the maximum is 11 calls/scan. Actual work can be lower when coverage fails or no positive first-pass direction exists.
+
+Do not hardcode pricing into a paid monitor. Read live billing/rate-limit state from the Suwappu API and measure your actual product ledger:
+
+```text
+builder contribution margin
+  = subscription/usage revenue
+  - Suwappu API cost
+  - delivery + storage + compute
+  - payment fees
+  - attributable support/operations
+```
+
+That is separate from a customer's strategy P&L. See [BUILDING_A_PRODUCT.md](BUILDING_A_PRODUCT.md).
+
+## Webhook contract and security
+
+Webhooks contain only currently due candidates and stay explicitly read-only. Each opportunity includes a stable retry `alertId`; a `monitor.configFingerprint` identifies the scan policy.
 
 ```json
 {
   "schemaVersion": 1,
   "type": "suwappu.arb.quote_candidate",
   "mode": "read_only",
-  "quoteToken": "USDC",
-  "quoteAmount": 100,
+  "observedAt": "2026-08-07T20:00:00.000Z",
+  "quoteRequests": 11,
+  "maxQuoteCalls": 100,
+  "maxConcurrentQuotes": 8,
   "opportunities": [
     {
+      "alertId": "arb_…",
       "asset": "ETH",
       "buyChain": "base",
       "sellChain": "arbitrum",
       "conservativeEdgeUsd": 0.83,
-      "conservativeEdgePct": 0.83,
-      "estimatedGasUsd": 0.08,
-      "reportedRouteFeesUsd": 1.6
+      "conservativeEdgePct": 0.83
     }
   ],
+  "monitor": { "configFingerprint": "93b0…" },
   "assumptions": {
     "prepositionedInventory": true,
     "inventoryRebalancingModeled": false,
@@ -154,62 +206,78 @@ Webhooks are emitted only when at least one candidate passes exact qualification
 }
 ```
 
-The CLI requires HTTPS, rejects obvious local/private literal targets, and treats a non-2xx response as a delivery failure. If you turn this example into a multi-tenant service, use an outbound allowlist/proxy and defend against DNS rebinding; string validation is not a full SSRF boundary.
+The CLI requires HTTPS, rejects obvious local/private literal hosts and URL credentials, disables redirects, and bounds delivery time. Production operators should also set:
+
+```bash
+export SUWAPPU_WEBHOOK_ALLOWED_HOSTS=alerts.example.com
+export SUWAPPU_WEBHOOK_SECRET='a-long-random-secret'
+```
+
+With a secret, the body is HMAC-SHA256 signed using the timestamp. Receivers should verify the signature/timestamp and deduplicate `alertId`. String-level hostname validation does not prevent DNS rebinding; multi-tenant services accepting untrusted webhook URLs still need an egress proxy/connection-time SSRF policy. See [docs/OPERATIONS.md](docs/OPERATIONS.md) and OWASP's [SSRF Prevention Cheat Sheet](https://cheatsheetseries.owasp.org/cheatsheets/Server_Side_Request_Forgery_Prevention_Cheat_Sheet.html).
+
+## Production operation
+
+Direct API calls are bounded by `SUWAPPU_OPERATION_TIMEOUT_MS` (25s default, max 30s). HTTP/network failures are sanitized rather than logging upstream bodies. `SUWAPPU_API_EVENTS=1` emits metadata-only operation/outcome/duration/status events to stderr.
+
+The supplied image runs as a non-root user and persists monitor state under `/data`. The Compose service deliberately performs **one `scan --json --fail-on-degraded` and does not restart** by default so deploying it cannot silently become an indefinite API-cost loop while still giving schedulers a meaningful degraded-coverage exit status.
+
+```bash
+cp .env.example .env
+# add SUWAPPU_API_KEY to .env
+docker compose run --rm arb-scanner
+```
+
+Continuous watching must be an explicit scheduling decision. For lock recovery, delivery-outcome uncertainty, incident order, SLOs, and release gates, use [docs/OPERATIONS.md](docs/OPERATIONS.md).
 
 ## How this stacks up against mature OSS
 
-[Hummingbot's Arbitrage Executor](https://hummingbot.org/strategies/v2-strategies/executors/arbitrage-executor/) tracks orders and evaluates profitability with transaction costs before executing. Its [XEMM Executor](https://hummingbot.org/strategies/v2-strategies/executors/xemm-executor/) also manages balances, live order state, and changing profitability.
+[Hummingbot's Arbitrage Executor](https://hummingbot.org/strategies/v2-strategies/executors/arbitrage-executor/) validates markets and owns order/profitability state including transaction costs. Its [XEMM Executor](https://hummingbot.org/strategies/v2-strategies/executors/xemm-executor/) goes further into live order/balance management.
 
-This repository should not pretend to be that execution engine. Its value is narrower:
+That is the bar for an **execution engine**, and this repo does not claim that title.
 
-| Capability | This repo | Mature execution framework |
+| Capability | Suwappu Arb Scanner | Mature execution framework |
 |---|---:|---:|
-| Suwappu-native executable quote screening | Yes | Different connectors |
-| Exact second-leg qualification | Yes | Yes |
-| Minimum-output + gas-cost guard | Yes | Yes / venue-specific |
-| Read-only safe default | Always | Configurable |
-| Order/fill lifecycle | No | Yes |
-| Inventory/rebalancing engine | No | Yes |
-| Backtesting / strategy evaluation | No | Usually separate or built in |
+| Suwappu-native executable quote screen | yes | different connectors |
+| exact minimum-output second-leg qualification | yes | venue/strategy dependent |
+| durable monitor history + alert transitions | yes | typically yes |
+| hard request/concurrency controls | yes | framework dependent |
+| wallet/sign/broadcast authority | **never** | yes/configurable |
+| order/fill/inventory lifecycle | no | yes |
+| backtesting/strategy evaluation | no | often separate/built in |
 
-Use this repo as a **Suwappu signal/product reference**. Use [Suwappu Flywheel](https://github.com/0xSoftBoi/suwappu-flywheel) for the broader replay → paper → live lifecycle, and graduate to a real stateful execution architecture before putting unattended capital behind an arb strategy.
+The differentiation is a safer Suwappu-native **intelligence and workflow primitive**. For replay → paper → live promotion patterns, study [Suwappu Flywheel](https://github.com/0xSoftBoi/suwappu-flywheel) rather than smuggling execution into this monitor.
 
-## Build an execution handoff, not a hidden trade button
+## Build on Suwappu
 
-If a paid product eventually adds execution, keep this scanner as the observation layer:
+This repo uses the public REST quote contract directly so its economic evidence is inspectable. Larger products should also evaluate the current [Suwappu SDK source](https://github.com/0xSoftBoi/suwappubot/tree/main/packages/sdk), MCP surface, and canonical [Suwappu builder docs](https://docs.suwappu.bot). Verify the package/API version you actually deploy instead of assuming unreleased source methods exist on a registry.
 
-1. Persist the candidate and customer intent.
-2. Verify both-chain inventory and risk limits.
-3. Fetch **fresh wallet-bound quotes** for both legs.
-4. Simulate; require `would_execute=true` for each intended leg.
-5. Require application/user approval and define what happens if only one leg lands.
-6. Submit with durable idempotency keys.
-7. Reconcile both final outcomes before labeling the cycle complete or calculating realized P&L.
-8. Rebalance inventory as a separate economic action with its own costs.
+Useful next layers:
 
-The Agent API quote/simulation/managed-execution boundaries are documented at [docs.suwappu.bot](https://docs.suwappu.bot).
+1. paid monitor — more saved policies, history, destinations, team access;
+2. analyst workspace — inventory snapshots, refreshed quotes, decisions/approvals, audit history;
+3. separate bounded execution service — only after real retention and a tested one-leg failure/reconciliation contract.
 
 ## Code map
 
-| File | Responsibility |
+| Path | Responsibility |
 |---|---|
-| `src/suwappu.ts` | Strict `POST /v1/agent/quote` adapter |
-| `src/scanner.ts` | Two-stage screening + exact qualification |
-| `src/reporter.ts` | Human output and read-only webhook schema |
-| `src/index.ts` | CLI, safe sequential watch loop |
-| `tests/` | Quote-contract and economic-logic regressions |
+| `src/suwappu.ts` | strict, deadline-bounded `POST /v1/agent/quote` adapter |
+| `src/scanner.ts` | two-stage screening, exact qualification, budget/concurrency controls |
+| `src/monitor.ts` | config fingerprint, durable candidate/history/delivery state |
+| `src/storage.ts` | strict atomic state and exclusive lock |
+| `src/reporter.ts` | human output + hardened signed webhook |
+| `src/index.ts` | CLI and sequential/backing-off watch loop |
+| `docs/OPERATIONS.md` | production runbook/SLO/recovery/release contract |
+| `tests/` | economic, API, state, concurrency, and delivery regressions |
 
-The example uses the public REST quote contract directly. For a larger app, also evaluate the [Suwappu SDK source](https://github.com/0xSoftBoi/suwappubot/tree/main/packages/sdk) and hosted MCP at `https://api.suwappu.bot/mcp`; verify the package version you actually install instead of assuming unreleased source methods are on the registry.
-
-## Develop
+## Develop and release
 
 ```bash
 bun install --frozen-lockfile
-bun run typecheck
-bun test
+bun run verify
 ```
 
-Tests use fake quote readers and mocked HTTP; they do not spend credits or touch funds.
+CI also builds the non-root container and runs CodeQL. Tests use fake quote readers or mocked HTTP; they do not spend credits or touch funds. See [CONTRIBUTING.md](CONTRIBUTING.md) and [CHANGELOG.md](CHANGELOG.md).
 
 ## License
 

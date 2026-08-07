@@ -47,6 +47,8 @@ function config(overrides: Partial<ScannerConfig> = {}): ScannerConfig {
     quoteAmount: 100,
     minEdgePct: 0.5,
     maxCandidates: 1,
+    maxQuoteCalls: 100,
+    maxConcurrentQuotes: 8,
     ...overrides,
   };
 }
@@ -159,5 +161,40 @@ describe("quote-qualified arb scan", () => {
     await expect(scanQuotes(config({ quoteToken: "DAI" }), reader)).rejects.toThrow(
       "requires USDC as the quote token",
     );
+  });
+
+  test("rejects a scan that can exceed its quote budget before making a request", async () => {
+    const reader = twoChainReader();
+    await expect(scanQuotes(config({ maxQuoteCalls: 4 }), reader)).rejects.toThrow(
+      "can request up to 5 quotes",
+    );
+    expect(reader.requests).toHaveLength(0);
+  });
+
+  test("bounds simultaneous quote requests", async () => {
+    let active = 0;
+    let peak = 0;
+    const reader: QuoteReader = {
+      async getQuote(request) {
+        active += 1;
+        peak = Math.max(peak, active);
+        await new Promise((resolve) => setTimeout(resolve, 5));
+        active -= 1;
+        if (request.fromToken === "USDC") return routeQuote(request, 0.05, 0.049);
+        return routeQuote(request, 100, 99.5);
+      },
+    };
+
+    await scanQuotes(
+      config({
+        chains: ["ethereum", "arbitrum", "base", "optimism"],
+        maxQuoteCalls: 20,
+        maxConcurrentQuotes: 2,
+        minEdgePct: 100,
+      }),
+      reader,
+    );
+
+    expect(peak).toBeLessThanOrEqual(2);
   });
 });

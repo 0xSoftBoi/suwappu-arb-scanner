@@ -21,6 +21,8 @@ Sell a reliable monitor for chosen assets, sizes, and chains:
 
 This stage needs no wallet and has no money-moving authority. Good paid boundaries are more saved monitors, higher cadence, longer history, more delivery destinations, exports, and team access.
 
+Version 2.0 of this repository already supplies the hard-to-fake substrate for this stage: durable scanner-qualified state/history, transition/cooldown webhook delivery, stable retry IDs, machine-readable scan records, request/concurrency budgets, and a production runbook. A hosted product still needs customer tenancy, auth/billing, UI/delivery integrations, and durable service-grade storage.
+
 ### Stage 2 — Analyst / approval workspace
 
 Add the workflow around a signal:
@@ -116,10 +118,10 @@ This separation lets you price a useful monitoring/workflow product even when a 
 
 The scanner exposes `quoteRequests` because request economics are part of the product.
 
-For one asset across `N` covered chains with at most `K` exact qualifications:
+For `A` assets across `N` configured chains with at most `K` exact qualifications globally:
 
 ```text
-maximum quote calls per scan = 2N + K
+maximum quote calls per scan = 2 × A × N + K
 
 API cost per scan
   = charged quote calls
@@ -127,7 +129,9 @@ API cost per scan
   × live credit USD value
 ```
 
-With the default four chains and three exact qualifications, that is at most 11 quote calls per scan per asset. Actual qualification calls can be lower when no positive first-pass screen exists.
+With the default one asset, four chains, and three exact qualifications, that is at most 11 quote calls per scan. Actual work can be lower when coverage fails or no positive first-pass screen exists.
+
+`--max-quote-calls` now enforces that worst-case bound **before the first request**. `--max-concurrent-quotes` is a separate burst/rate-pressure control; the default is eight simultaneous quote requests. Do not raise either merely to make a large monitor configuration fit. Make the customer/plan economics justify the larger budget first.
 
 Suwappu pricing/rate limits can change. Query `GET /v1/agent/billing` and honor live rate-limit headers instead of hardcoding a dollar cost or requests/minute into your business model. Paid/bypass tiers can have very different marginal call economics from a metered free-tier key.
 
@@ -145,26 +149,28 @@ Then add a margin buffer for retries, upstream errors, larger asset sets, and su
 
 ## 5. Prevent “alert spam” from becoming your churn engine
 
-Raw threshold alerts are easy to clone. A better monitor has state:
+Raw threshold alerts are easy to clone. This repository now implements the base stateful monitor contract:
 
-- deduplicate the same asset/buy/sell direction,
-- alert on transition into a qualified state rather than every poll,
-- add hysteresis for enter/exit thresholds,
-- include quote age and coverage degradation,
-- suppress candidates when required gas-cost coverage is incomplete,
-- store the exact assumptions that produced the candidate,
-- show when a candidate decayed before review.
+- deduplicate the same normalized config + asset/buy/sell direction;
+- alert on entry and optional cooldown rather than every poll;
+- keep a stable `alertId` across uncertain webhook retries;
+- retain bounded scan history, coverage, error count, quote usage, and config fingerprint;
+- suppress promotion when required gas-cost coverage is incomplete;
+- refuse to infer candidate decay from a degraded scan.
 
-Those features turn a script into an operations product and reduce webhook/notification cost at the same time.
+Useful hosted-product extensions are hysteresis with separate enter/exit thresholds, explicit “candidate decayed” duration analytics, user feedback labels, longer database-backed history, and multi-channel delivery. Do not describe those as implemented by this CLI until they are.
+
+The durable state here is local single-writer state, not a multi-tenant database. A hosted service should use tenant-scoped storage/locks and an outbound webhook egress boundary; do not mount the same local state directory into multiple replicas.
 
 ## 6. Use OSS as the bar, not as a feature checklist
 
 [Hummingbot's Arbitrage Executor](https://hummingbot.org/strategies/v2-strategies/executors/arbitrage-executor/) validates candidate markets, tracks orders, accounts for transaction costs, and owns execution state. The [XEMM Executor](https://hummingbot.org/strategies/v2-strategies/executors/xemm-executor/) adds live order management, balance validation, and changing profitability calculations.
 
-That is the correct benchmark for claiming “execution engine.” This repository intentionally stops earlier. Its differentiation should be:
+That is the correct benchmark for claiming “execution engine.” This repository intentionally stops earlier. Its differentiation is:
 
 - Suwappu-native route qualification,
-- a clean read-only integration surface,
+- a permanently read-only integration surface,
+- stateful/idempotent alert operations with bounded API work,
 - a safe handoff into Suwappu quote/simulation/execution primitives,
 - product-grade signal provenance and economics.
 
@@ -174,15 +180,15 @@ If you need strategy replay/paper/live promotion, use the [Suwappu Flywheel](htt
 
 Do not start by building autonomous execution.
 
-### Week 1 — Instrument the monitor
+### Week 1 — Run the instrumented monitor
 
 - Create one monitor per intended customer/segment.
-- Record scan coverage, quote calls, errors, first-pass screens, and qualifications.
-- Add a delivery test so “configured” is not confused with “working.”
+- Export the built-in scan/history records and measure coverage, quote calls, errors, first-pass screens, and qualifications.
+- Verify signed webhook delivery end-to-end so “configured” is not confused with “working.”
 
-### Week 2 — Build the saved workflow
+### Week 2 — Build the customer workflow
 
-- Persist qualified candidates and decay time.
+- Move tenant history beyond the CLI's local single-writer state when you need multi-replica service operation.
 - Let users tune assets, chain pairs, notional, and edge.
 - Ask users to label candidates useful / irrelevant and why.
 

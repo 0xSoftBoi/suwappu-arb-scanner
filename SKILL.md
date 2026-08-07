@@ -1,6 +1,6 @@
 ---
 name: suwappu-arb-scanner
-description: Read-only Suwappu arb intelligence using executable swap quotes, conservative exact qualification, and no transaction submission
+description: Stateful read-only Suwappu arb intelligence using executable quotes, conservative exact qualification, bounded API work, and no transaction authority
 user-invocable: true
 tools:
   - scan_arb
@@ -16,7 +16,7 @@ metadata:
 
 # Suwappu Arb Scanner
 
-Use this skill to screen Suwappu **swap quotes** across chains and report read-only, quote-qualified arb candidates.
+Use this skill to screen Suwappu **swap quotes** across chains and report durable, read-only, quote-qualified opportunity candidates.
 
 Do not use the generic `/prices` USD feed as if it were chain-specific executable liquidity. Do not describe a candidate as guaranteed or realized profit.
 
@@ -46,11 +46,13 @@ Return:
 - quote expiry,
 - partial-coverage errors.
 
+Honor the configured `--max-quote-calls` and `--max-concurrent-quotes` bounds. Do not bypass them to make a large scan fit.
+
 The candidate assumes pre-positioned inventory. Inventory rebalancing is not modeled.
 
 ### watch_arb
 
-Repeat read-only scans. Wait for each scan to finish before starting the next one; do not overlap quote bursts. Optionally emit the repository's versioned HTTPS webhook payload for candidates that pass exact qualification.
+Repeat read-only scans. Wait for each scan to finish, then apply the base interval; repeated full failures back off. The persistent monitor lock prevents a second writer using the same state directory. Delivery is transition/cooldown aware rather than every-poll spam, and uncertain retries preserve `alertId` for downstream deduplication.
 
 ### list_monitored
 
@@ -65,11 +67,13 @@ Show the default asset/quote pair and chains. Defaults are chosen because the sa
 - Do not infer execution success from quote or simulation success.
 - Before a separate trading workflow, fetch fresh wallet-bound quotes, simulate each leg, require `would_execute=true`, apply risk/approval policy, submit with durable idempotency, and reconcile final outcomes.
 - A two-leg execution workflow must define its one-leg failure/unwind policy before it moves funds.
+- A degraded quote scan is not proof that an existing candidate decayed; preserve scanner-qualified state until a clean scan can evaluate absence.
+- A webhook timeout is delivery-outcome unknown. Receivers should verify signatures when enabled and deduplicate `alertId`.
 
 ## Product guidance
 
 Prefer a paid read-only monitor or analyst/approval workspace before autonomous execution. Keep builder subscription/usage revenue separate from customer trading P&L and include Suwappu quote-call cost in contribution margin.
 
-See `BUILDING_A_PRODUCT.md` for the adoption funnel, unit-economics formulas, OSS benchmark, and execution handoff.
+See `BUILDING_A_PRODUCT.md` for the adoption funnel, unit-economics formulas, OSS benchmark, and execution handoff. See `docs/OPERATIONS.md` for state-lock recovery, call budgets, webhook hardening, SLOs, and release gates.
 
 For canonical builder docs, see https://docs.suwappu.bot and the SDK/MCP source at https://github.com/0xSoftBoi/suwappubot.
