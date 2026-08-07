@@ -1,96 +1,293 @@
-import type { PriceReader } from "./suwappu.js";
+import type { QuoteReader, RouteQuote } from "./suwappu.js";
 
-export interface PriceResult {
-  token: string;
-  chain: string;
-  price: number;
+export interface ScannerConfig {
+  assets: string[];
+  chains: string[];
+  quoteToken: string;
+  quoteAmount: number;
+  minEdgePct: number;
+  maxCandidates: number;
 }
 
-export interface Opportunity {
-  token: string;
+export interface ScanError {
+  asset: string;
+  chain: string;
+  leg: "buy" | "sell_probe" | "qualify_sell";
+  message: string;
+}
+
+export interface ScreenCandidate {
+  asset: string;
   buyChain: string;
   sellChain: string;
-  buyPrice: number;
-  sellPrice: number;
-  spreadPct: number;
-  grossSpreadPerUnit: number;
+  screenEdgePct: number;
 }
 
-export async function scanPair(
-  token: string,
-  chains: string[],
-  prices: PriceReader
-): Promise<PriceResult[]> {
-  const settled = await Promise.all(
-    chains.map(async (chain) => {
+export interface QualifiedOpportunity {
+  asset: string;
+  quoteToken: string;
+  buyChain: string;
+  sellChain: string;
+  inputAmount: number;
+  buyExpectedAsset: number;
+  buyMinimumAsset: number;
+  sellExpectedQuote: number;
+  sellMinimumQuote: number;
+  estimatedGasUsd: number;
+  reportedRouteFeesUsd: number;
+  gasEstimateComplete: boolean;
+  routeFeeEstimateComplete: boolean;
+  expectedEdgeUsd: number;
+  expectedEdgePct: number;
+  conservativeEdgeUsd: number;
+  conservativeEdgePct: number;
+  expiresAtMs: number;
+}
+
+export interface ScanResult {
+  observedAt: string;
+  quoteToken: string;
+  quoteAmount: number;
+  quoteRequests: number;
+  assetsCovered: number;
+  marketsAttempted: number;
+  marketsCovered: number;
+  screened: ScreenCandidate[];
+  opportunities: QualifiedOpportunity[];
+  errors: ScanError[];
+}
+
+interface ChainQuotes {
+  chain: string;
+  buy: RouteQuote;
+  sellProbe: RouteQuote;
+}
+
+interface InternalScreen extends ScreenCandidate {
+  buy: RouteQuote;
+}
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+function median(values: number[]): number {
+  if (values.length === 0) throw new Error("Cannot calculate median of an empty list");
+  const sorted = [...values].sort((a, b) => a - b);
+  const middle = Math.floor(sorted.length / 2);
+  if (sorted.length % 2 === 1) return sorted[middle];
+  return (sorted[middle - 1] + sorted[middle]) / 2;
+}
+
+function normalizeConfig(config: ScannerConfig): ScannerConfig {
+  const assets = [...new Set(config.assets.map((value) => value.trim().toUpperCase()).filter(Boolean))];
+  const chains = [...new Set(config.chains.map((value) => value.trim().toLowerCase()).filter(Boolean))];
+  const quoteToken = config.quoteToken.trim().toUpperCase();
+
+  if (assets.length === 0) throw new Error("At least one asset is required");
+  if (chains.length < 2) throw new Error("At least two chains are required");
+  if (!quoteToken) throw new Error("A quote token is required");
+  if (quoteToken !== "USDC") {
+    throw new Error(
+      "This scanner currently requires USDC as the quote token so USD gas estimates stay in one accounting unit",
+    );
+  }
+  if (assets.includes(quoteToken)) {
+    throw new Error("Assets must not include the quote token");
+  }
+  if (!Number.isFinite(config.quoteAmount) || config.quoteAmount <= 0 || config.quoteAmount > 1_000_000) {
+    throw new Error("Quote amount must be > 0 and <= 1,000,000");
+  }
+  if (!Number.isFinite(config.minEdgePct) || config.minEdgePct < 0) {
+    throw new Error("Minimum edge must be a non-negative percentage");
+  }
+  if (!Number.isInteger(config.maxCandidates) || config.maxCandidates < 1 || config.maxCandidates > 20) {
+    throw new Error("maxCandidates must be an integer from 1 to 20");
+  }
+
+  return { ...config, assets, chains, quoteToken };
+}
+
+async function scanAsset(
+  asset: string,
+  config: ScannerConfig,
+  reader: QuoteReader,
+  errors: ScanError[],
+): Promise<{ screens: InternalScreen[]; quoteRequests: number; covered: number }> {
+  let quoteRequests = 0;
+
+  const buyResults = await Promise.all(
+    config.chains.map(async (chain) => {
+      quoteRequests += 1;
       try {
-        return {
-          token,
+        const buy = await reader.getQuote({
+          fromToken: config.quoteToken,
+          toToken: asset,
+          amount: config.quoteAmount,
           chain,
-          price: await prices.getPrice(token, chain),
-        };
-      } catch {
+        });
+        return { chain, buy };
+      } catch (error) {
+        errors.push({ asset, chain, leg: "buy", message: errorMessage(error) });
         return null;
       }
-    })
+    }),
   );
 
-  return settled.filter((result): result is PriceResult => result !== null && result.price > 0);
-}
+  const buys = buyResults.filter(
+    (value): value is { chain: string; buy: RouteQuote } => value !== null,
+  );
+  if (buys.length < 2) return { screens: [], quoteRequests, covered: 0 };
 
-export async function scanAll(
-  tokens: string[],
-  chains: string[],
-  prices: PriceReader
-): Promise<PriceResult[]> {
-  const all: PriceResult[] = [];
+  // Use one common, notional-sized asset amount for the cheap first-pass sell
+  // matrix. Exact qualification below re-quotes the winning sell leg with the
+  // first leg's conservative amount, so this approximation never becomes an
+  // execution/profit claim.
+  const probeAssetAmount = median(buys.map(({ buy }) => buy.amountOut));
 
-  for (const token of tokens) {
-    all.push(...(await scanPair(token, chains, prices)));
-  }
-
-  return all;
-}
-
-export function findOpportunities(
-  results: PriceResult[],
-  minSpreadPct: number
-): Opportunity[] {
-  const byToken = new Map<string, PriceResult[]>();
-
-  for (const result of results) {
-    const existing = byToken.get(result.token) ?? [];
-    existing.push(result);
-    byToken.set(result.token, existing);
-  }
-
-  const opportunities: Opportunity[] = [];
-
-  for (const [token, prices] of byToken) {
-    if (prices.length < 2) continue;
-
-    for (let i = 0; i < prices.length; i++) {
-      for (let j = i + 1; j < prices.length; j++) {
-        const a = prices[i];
-        const b = prices[j];
-        const [buy, sell] = a.price < b.price ? [a, b] : [b, a];
-        const grossSpreadPerUnit = sell.price - buy.price;
-        const spreadPct = (grossSpreadPerUnit / buy.price) * 100;
-
-        if (spreadPct >= minSpreadPct) {
-          opportunities.push({
-            token,
-            buyChain: buy.chain,
-            sellChain: sell.chain,
-            buyPrice: buy.price,
-            sellPrice: sell.price,
-            spreadPct,
-            grossSpreadPerUnit,
-          });
-        }
+  const sellResults = await Promise.all(
+    buys.map(async ({ chain, buy }) => {
+      quoteRequests += 1;
+      try {
+        const sellProbe = await reader.getQuote({
+          fromToken: asset,
+          toToken: config.quoteToken,
+          amount: probeAssetAmount,
+          chain,
+        });
+        return { chain, buy, sellProbe } satisfies ChainQuotes;
+      } catch (error) {
+        errors.push({ asset, chain, leg: "sell_probe", message: errorMessage(error) });
+        return null;
       }
+    }),
+  );
+
+  const markets = sellResults.filter((value): value is ChainQuotes => value !== null);
+  const screens: InternalScreen[] = [];
+
+  for (const buyMarket of markets) {
+    const effectiveBuy = config.quoteAmount / buyMarket.buy.amountOut;
+    for (const sellMarket of markets) {
+      if (sellMarket.chain === buyMarket.chain) continue;
+      const effectiveSell = sellMarket.sellProbe.amountOut / sellMarket.sellProbe.amountIn;
+      const screenEdgePct = ((effectiveSell - effectiveBuy) / effectiveBuy) * 100;
+      if (screenEdgePct <= 0) continue;
+      screens.push({
+        asset,
+        buyChain: buyMarket.chain,
+        sellChain: sellMarket.chain,
+        screenEdgePct,
+        buy: buyMarket.buy,
+      });
     }
   }
 
-  return opportunities.sort((a, b) => b.spreadPct - a.spreadPct);
+  screens.sort((a, b) => b.screenEdgePct - a.screenEdgePct);
+  return { screens, quoteRequests, covered: markets.length };
+}
+
+async function qualify(
+  screen: InternalScreen,
+  config: ScannerConfig,
+  reader: QuoteReader,
+): Promise<QualifiedOpportunity> {
+  // Feed the first leg's minimum output into the second quote. This is still a
+  // pre-positioned-inventory screen: it does not pretend the asset magically
+  // moves from buyChain to sellChain.
+  const sell = await reader.getQuote({
+    fromToken: screen.asset,
+    toToken: config.quoteToken,
+    amount: screen.buy.amountOutMin,
+    chain: screen.sellChain,
+  });
+
+  // Li.Fi's routed amount_out already reflects route/platform fees. Do not
+  // subtract feeCosts a second time. Gas is reported separately from token
+  // output, so it is the explicit USD cost deducted here.
+  const estimatedGasUsd = (screen.buy.estimatedGasUsd ?? 0) + (sell.estimatedGasUsd ?? 0);
+  const reportedRouteFeesUsd = (screen.buy.bridgeFeeUsd ?? 0) + (sell.bridgeFeeUsd ?? 0);
+  const expectedEdgeUsd = sell.amountOut - config.quoteAmount - estimatedGasUsd;
+  const conservativeEdgeUsd = sell.amountOutMin - config.quoteAmount - estimatedGasUsd;
+
+  return {
+    asset: screen.asset,
+    quoteToken: config.quoteToken,
+    buyChain: screen.buyChain,
+    sellChain: screen.sellChain,
+    inputAmount: config.quoteAmount,
+    buyExpectedAsset: screen.buy.amountOut,
+    buyMinimumAsset: screen.buy.amountOutMin,
+    sellExpectedQuote: sell.amountOut,
+    sellMinimumQuote: sell.amountOutMin,
+    estimatedGasUsd,
+    reportedRouteFeesUsd,
+    gasEstimateComplete: screen.buy.estimatedGasUsd !== null && sell.estimatedGasUsd !== null,
+    routeFeeEstimateComplete: screen.buy.bridgeFeeUsd !== null && sell.bridgeFeeUsd !== null,
+    expectedEdgeUsd,
+    expectedEdgePct: (expectedEdgeUsd / config.quoteAmount) * 100,
+    conservativeEdgeUsd,
+    conservativeEdgePct: (conservativeEdgeUsd / config.quoteAmount) * 100,
+    expiresAtMs: Math.min(screen.buy.expiresAtMs, sell.expiresAtMs),
+  };
+}
+
+export async function scanQuotes(
+  input: ScannerConfig,
+  reader: QuoteReader,
+): Promise<ScanResult> {
+  const config = normalizeConfig(input);
+  const errors: ScanError[] = [];
+  const allScreens: InternalScreen[] = [];
+  let quoteRequests = 0;
+  let marketsCovered = 0;
+  let assetsCovered = 0;
+
+  // Run assets sequentially to keep each burst bounded by the chain count.
+  for (const asset of config.assets) {
+    const result = await scanAsset(asset, config, reader, errors);
+    allScreens.push(...result.screens);
+    quoteRequests += result.quoteRequests;
+    marketsCovered += result.covered;
+    if (result.covered >= 2) assetsCovered += 1;
+  }
+
+  allScreens.sort((a, b) => b.screenEdgePct - a.screenEdgePct);
+  const opportunities: QualifiedOpportunity[] = [];
+
+  for (const screen of allScreens.slice(0, config.maxCandidates)) {
+    quoteRequests += 1;
+    try {
+      const opportunity = await qualify(screen, config, reader);
+      if (
+        opportunity.gasEstimateComplete &&
+        opportunity.expiresAtMs > Date.now() + 5_000 &&
+        opportunity.conservativeEdgePct >= config.minEdgePct
+      ) {
+        opportunities.push(opportunity);
+      }
+    } catch (error) {
+      errors.push({
+        asset: screen.asset,
+        chain: screen.sellChain,
+        leg: "qualify_sell",
+        message: errorMessage(error),
+      });
+    }
+  }
+
+  opportunities.sort((a, b) => b.conservativeEdgePct - a.conservativeEdgePct);
+
+  return {
+    observedAt: new Date().toISOString(),
+    quoteToken: config.quoteToken,
+    quoteAmount: config.quoteAmount,
+    quoteRequests,
+    assetsCovered,
+    marketsAttempted: config.assets.length * config.chains.length,
+    marketsCovered,
+    screened: allScreens.slice(0, config.maxCandidates).map(({ buy: _buy, ...screen }) => screen),
+    opportunities,
+    errors,
+  };
 }

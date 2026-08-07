@@ -3,122 +3,152 @@ import { Command } from "commander";
 import chalk from "chalk";
 import ora from "ora";
 import { loadConfig } from "./config.js";
-import { scanAll, findOpportunities } from "./scanner.js";
+import { scanQuotes, type ScannerConfig } from "./scanner.js";
 import { consoleReport, webhookReport, validateWebhookUrl } from "./reporter.js";
-import { DEFAULT_TOKENS, DEFAULT_CHAINS } from "./tokens.js";
-import { SuwappuPriceReader } from "./suwappu.js";
+import { DEFAULT_ASSETS, DEFAULT_CHAINS, DEFAULT_QUOTE_TOKEN } from "./tokens.js";
+import { SuwappuQuoteReader } from "./suwappu.js";
+
+interface ScanOptions {
+  minEdge?: string;
+  minSpread?: string;
+  minProfit?: string;
+  notional?: string;
+  assets?: string;
+  tokens?: string;
+  chains?: string;
+  maxCandidates?: string;
+  webhook?: string;
+}
 
 const program = new Command();
 
 program
   .name("suwappu-arb")
-  .description("Read-only cross-chain gross-spread scanner using Suwappu")
-  .version("1.0.0");
+  .description("Read-only, quote-qualified cross-chain arb screening with Suwappu")
+  .version("1.1.0");
 
-function spreadThreshold(opts: { minSpread?: string; minProfit?: string }): number {
-  const value = Number.parseFloat(opts.minProfit ?? opts.minSpread ?? "0.5");
-  if (!Number.isFinite(value) || value <= 0) {
-    throw new Error("--min-spread must be a positive number");
-  }
-  return value;
+function csv(value: string | undefined, fallback: string[]): string[] {
+  if (!value) return fallback;
+  return value.split(",").map((item) => item.trim()).filter(Boolean);
 }
 
-program
-  .command("scan")
-  .description("One-time scan for cross-chain price discrepancies")
-  .option("--min-spread <pct>", "Minimum gross spread %", "0.5")
-  .option("--min-profit <pct>", "Deprecated alias for --min-spread")
-  .option("--chains <chains>", "Chains to scan (comma-separated)")
-  .option("--tokens <tokens>", "Tokens to scan (comma-separated)")
-  .option("--webhook <url>", "Webhook URL for notifications")
-  .action(async (opts) => {
-    const config = loadConfig();
-    const prices = new SuwappuPriceReader(config.apiKey);
-    const minSpread = spreadThreshold(opts);
+function positiveNumber(value: string | undefined, fallback: number, label: string): number {
+  const parsed = Number(value ?? fallback);
+  if (!Number.isFinite(parsed) || parsed <= 0) {
+    throw new Error(`${label} must be a positive number`);
+  }
+  return parsed;
+}
 
-    if (opts.webhook) {
-      validateWebhookUrl(opts.webhook);
-    }
+function buildScannerConfig(opts: ScanOptions): ScannerConfig {
+  const minEdgePct = Number(opts.minProfit ?? opts.minSpread ?? opts.minEdge ?? "0.5");
+  if (!Number.isFinite(minEdgePct) || minEdgePct < 0) {
+    throw new Error("--min-edge must be a non-negative percentage");
+  }
 
-    const chains = opts.chains?.split(",") ?? DEFAULT_CHAINS;
-    const tokens = opts.tokens?.split(",") ?? DEFAULT_TOKENS;
+  const maxCandidates = Number(opts.maxCandidates ?? "3");
+  if (!Number.isInteger(maxCandidates) || maxCandidates < 1 || maxCandidates > 20) {
+    throw new Error("--max-candidates must be an integer from 1 to 20");
+  }
 
-    const spinner = ora(`Scanning ${tokens.length} tokens across ${chains.length} chains...`).start();
-    const results = await scanAll(tokens, chains, prices);
+  return {
+    assets: csv(opts.tokens ?? opts.assets, DEFAULT_ASSETS),
+    chains: csv(opts.chains, DEFAULT_CHAINS),
+    quoteToken: DEFAULT_QUOTE_TOKEN,
+    quoteAmount: positiveNumber(opts.notional, 100, "--notional"),
+    minEdgePct,
+    maxCandidates,
+  };
+}
+
+function addScanOptions(command: Command): Command {
+  return command
+    .option("--min-edge <pct>", "Minimum conservative quoted edge %", "0.5")
+    .option("--min-spread <pct>", "Deprecated alias for --min-edge")
+    .option("--min-profit <pct>", "Deprecated alias for --min-edge")
+    .option("--notional <amount>", "Quote-token notional per first leg", "100")
+    .option("--assets <list>", "Comma-separated assets")
+    .option("--tokens <list>", "Deprecated alias for --assets")
+    .option("--chains <list>", "Comma-separated chain keys")
+    .option("--max-candidates <n>", "Exact-qualify at most N first-pass candidates", "3")
+    .option("--webhook <url>", "HTTPS webhook for qualified candidates");
+}
+
+async function runScan(opts: ScanOptions, webhookFailureIsFatal: boolean): Promise<void> {
+  if (opts.webhook) validateWebhookUrl(opts.webhook);
+  const runtime = loadConfig();
+  const reader = new SuwappuQuoteReader(runtime.apiKey);
+  const scannerConfig = buildScannerConfig(opts);
+  const spinner = ora(
+    `Quoting ${scannerConfig.assets.length} asset(s) across ${scannerConfig.chains.length} chains...`,
+  ).start();
+
+  let result;
+  try {
+    result = await scanQuotes(scannerConfig, reader);
+  } finally {
     spinner.stop();
+  }
 
-    const opportunities = findOpportunities(results, minSpread);
-    consoleReport(opportunities);
+  consoleReport(result);
 
-    if (opts.webhook && opportunities.length > 0) {
-      await webhookReport(opportunities, opts.webhook);
+  if (result.assetsCovered === 0) {
+    throw new Error("Scan had no asset with at least two fully quoted chains; refusing to report healthy coverage");
+  }
+
+  if (opts.webhook && result.opportunities.length > 0) {
+    try {
+      await webhookReport(result, opts.webhook);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      if (webhookFailureIsFatal) throw new Error(`Alert delivery failed: ${message}`);
+      console.error(chalk.red(`Alert delivery failed: ${message}`));
     }
-  });
+  }
+}
 
-program
-  .command("watch")
-  .description("Continuously monitor cross-chain price discrepancies")
-  .option("--interval <seconds>", "Scan interval in seconds", "60")
-  .option("--min-spread <pct>", "Minimum gross spread %", "0.5")
-  .option("--min-profit <pct>", "Deprecated alias for --min-spread")
-  .option("--chains <chains>", "Chains to scan (comma-separated)")
-  .option("--tokens <tokens>", "Tokens to scan (comma-separated)")
-  .option("--webhook <url>", "Webhook URL for notifications")
-  .action(async (opts) => {
-    const config = loadConfig();
-    const prices = new SuwappuPriceReader(config.apiKey);
-    const intervalSeconds = Number.parseInt(opts.interval, 10);
-    const minSpread = spreadThreshold(opts);
+addScanOptions(
+  program.command("scan").description("Run one read-only quote screen and exact-qualify top candidates"),
+).action(async (opts: ScanOptions) => {
+  await runScan(opts, true);
+});
 
-    if (!Number.isFinite(intervalSeconds) || intervalSeconds <= 0) {
-      throw new Error("--interval must be a positive number of seconds");
-    }
-
-    if (opts.webhook) {
-      validateWebhookUrl(opts.webhook);
-    }
-
-    const chains = opts.chains?.split(",") ?? DEFAULT_CHAINS;
-    const tokens = opts.tokens?.split(",") ?? DEFAULT_TOKENS;
+addScanOptions(
+  program.command("watch").description("Repeat quote screens without overlapping in-flight scans"),
+)
+  .option("--interval <seconds>", "Seconds between scan starts", "60")
+  .action(async (opts: ScanOptions & { interval?: string }) => {
+    const intervalSeconds = positiveNumber(opts.interval, 60, "--interval");
 
     console.log(chalk.bold("Arb Scanner — Watch Mode"));
-    console.log(`  Tokens: ${tokens.join(", ")}`);
-    console.log(`  Chains: ${chains.join(", ")}`);
-    console.log(`  Min gross spread: ${minSpread}%`);
     console.log(`  Interval: ${intervalSeconds}s`);
-    console.log(chalk.dim("\nPress Ctrl+C to stop.\n"));
+    console.log(chalk.dim("  Read-only quote requests only. Press Ctrl+C to stop.\n"));
 
-    const scan = async () => {
-      const results = await scanAll(tokens, chains, prices);
-      const opportunities = findOpportunities(results, minSpread);
-
-      if (opportunities.length > 0) {
-        consoleReport(opportunities);
-        if (opts.webhook) {
-          await webhookReport(opportunities, opts.webhook);
-        }
-      } else {
-        console.log(
-          chalk.dim(
-            `[${new Date().toLocaleTimeString()}] No candidates above ${minSpread}% gross spread`
-          )
-        );
+    while (true) {
+      const startedAt = Date.now();
+      try {
+        await runScan(opts, false);
+      } catch (error) {
+        console.error(chalk.red(error instanceof Error ? error.message : String(error)));
       }
-    };
 
-    await scan();
-    setInterval(() => void scan(), intervalSeconds * 1000);
-    await new Promise(() => {});
+      const elapsedMs = Date.now() - startedAt;
+      const waitMs = Math.max(0, intervalSeconds * 1_000 - elapsedMs);
+      await new Promise((resolve) => setTimeout(resolve, waitMs));
+    }
   });
 
 program
-  .command("tokens")
-  .description("List monitored token/chain pairs")
+  .command("markets")
+  .alias("tokens")
+  .description("Show the default quote market and chains")
   .action(() => {
-    console.log(chalk.bold("Monitored Tokens:"));
-    console.log(`  ${DEFAULT_TOKENS.join(", ")}`);
-    console.log(chalk.bold("\nMonitored Chains:"));
+    console.log(chalk.bold("Default quote market:"));
+    console.log(`  Assets: ${DEFAULT_ASSETS.join(", ")}`);
+    console.log(`  Quote token: ${DEFAULT_QUOTE_TOKEN}`);
+    console.log(chalk.bold("\nDefault chains:"));
     console.log(`  ${DEFAULT_CHAINS.join(", ")}`);
+    console.log(chalk.dim("\nUse --assets WETH and add polygon when you need the common wrapped asset."));
   });
 
 program.parseAsync().catch((error: unknown) => {

@@ -1,7 +1,7 @@
 {
   "name": "suwappu-arb-scanner",
-  "version": "1.0.0",
-  "description": "Read-only cross-chain gross-spread scanner using Suwappu",
+  "version": "1.1.0",
+  "description": "Read-only cross-chain arb screening with exact Suwappu quote qualification",
   "type": "module",
   "bin": {
     "suwappu-arb": "src/index.ts"
@@ -9,6 +9,7 @@
   "scripts": {
     "scan": "bun src/index.ts scan",
     "watch": "bun src/index.ts watch",
+    "markets": "bun src/index.ts markets",
     "tokens": "bun src/index.ts tokens",
     "typecheck": "tsc --noEmit",
     "test": "bun test"
@@ -18,7 +19,7 @@
     "url": "https://github.com/0xSoftBoi/suwappu-arb-scanner"
   },
   "homepage": "https://github.com/0xSoftBoi/suwappu-arb-scanner#readme",
-  "keywords": ["suwappu", "arbitrage", "scanner", "defi", "cross-chain", "prices"],
+  "keywords": ["suwappu", "arbitrage", "scanner", "defi", "cross-chain", "quotes"],
   "author": "Suwappu",
   "dependencies": {
     "chalk": "^5.3.0",
