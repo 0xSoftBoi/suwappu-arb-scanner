@@ -1,19 +1,33 @@
 # Suwappu Arb Scanner
 
-A small, read-only TypeScript example for finding cross-chain price discrepancies with [Suwappu](https://suwappu.bot).
+A small, read-only TypeScript reference for screening **quoted** cross-chain price dislocations with [Suwappu](https://suwappu.bot).
 
-It is intentionally a scanner, not a trading bot: it reads prices, calculates gross spreads, and can send alerts. It never signs or broadcasts a transaction.
+This is deliberately not a trading bot. It requests short-lived swap quotes, compares effective buy/sell prices, exactly re-quotes the best candidate legs, and reports conservative quoted economics. It never signs or broadcasts a transaction.
 
-## What this teaches
+## Why quote instead of polling USD prices?
 
-- Read current Suwappu prices for a token on multiple chains.
-- Keep API access behind a tiny `PriceReader` interface so the scan math is easy to test.
-- Rank cross-chain spread candidates without confusing gross price differences with net profit.
-- Build a safe monitoring loop or webhook integration before adding any execution path.
+Suwappu's `GET /v1/agent/prices` endpoint is a useful CoinGecko-backed USD reference feed, but it is not chain-specific executable liquidity. Calling it once for Base and once for Arbitrum does not create a cross-chain market comparison.
 
-Suwappu currently supports 14 chains. This example defaults to Ethereum, Arbitrum, Base, Optimism, and Polygon; pass `--chains` to choose a different subset.
+This example uses the surface that actually answers the builder's question:
+
+```http
+POST /v1/agent/quote
+Authorization: Bearer suwappu_sk_...
+```
+
+For each configured asset it:
+
+1. Quotes `USDC -> asset` at the same notional on every chain.
+2. Uses a common notional-sized asset amount to quote `asset -> USDC` on every covered chain.
+3. Ranks cross-chain buy/sell combinations by effective quoted price.
+4. Re-quotes the best sell legs using the **buy quote's minimum output** as the exact sell input.
+5. Reports expected edge, minimum-output edge, reported gas/bridge estimates, quote TTL, and partial coverage.
+
+The result is a much stronger signal than a reference-price difference, but it is still a screen—not realized P&L.
 
 ## Quick start
+
+Requires [Bun](https://bun.sh/) 1.3.14 or newer.
 
 ```bash
 git clone https://github.com/0xSoftBoi/suwappu-arb-scanner.git
@@ -22,107 +36,180 @@ bun install --frozen-lockfile
 
 curl -X POST https://api.suwappu.bot/v1/agent/register \
   -H "Content-Type: application/json" \
-  -d '{"name":"my-arb-scanner"}'
+  -d '{"name":"my-arb-monitor"}'
 
 export SUWAPPU_API_KEY=suwappu_sk_...
 bun run scan
 ```
 
-For continuous monitoring:
+The defaults screen `ETH/USDC` on Ethereum, Arbitrum, Base, and Optimism with a 100 USDC notional. Those defaults intentionally use the same pair on every chain.
+
+Try a different common asset or size:
 
 ```bash
-bun run watch -- --interval 30 --min-spread 0.75
+bun run scan -- --assets WETH --chains ethereum,arbitrum,base,optimism,polygon --notional 500
+bun run scan -- --min-edge 0.25 --max-candidates 2
+bun run watch -- --interval 60 --webhook https://alerts.example.com/suwappu
 ```
+
+`--tokens` remains as a compatibility alias for `--assets`; `--min-spread` and `--min-profit` remain as aliases for `--min-edge`.
+
+## What “qualified” means
+
+Suppose a 100 USDC buy quote on Base has:
+
+- expected output: `0.0300 ETH`
+- minimum output after slippage: `0.0291 ETH`
+
+The first-pass matrix can identify another chain with a better effective sell price. Qualification then asks Suwappu for a fresh sell quote on that chain for exactly `0.0291 ETH`, not a made-up spot price.
+
+The scanner reports:
+
+```text
+expected edge      = expected USDC out - input USDC - estimated gas
+conservative edge  = minimum USDC out  - input USDC - estimated gas
+```
+
+The `--min-edge` threshold applies to the conservative figure.
+
+Suwappu's routed `amount_out` already reflects route/platform fees, so the scanner does **not** subtract the quote's reported route-fee field a second time. Gas is reported outside token output, so estimated gas for both legs is subtracted. This reference deliberately fixes the accounting token to USDC so the token amounts and USD gas estimate share a practical dollar unit; a product using a non-USD accounting asset needs an explicit live conversion before doing edge math. A candidate is **not promoted** if either leg is missing the EVM gas estimate, and quotes with 5 seconds or less of TTL remaining are also rejected. The webhook still includes the separately reported route-fee total for auditability.
+
+## The important assumption: pre-positioned inventory
+
+Two independent same-chain legs do **not** move the asset from the buy chain to the sell chain. A candidate therefore assumes you already have the required inventory on both chains, or that a separate inventory/rebalancing workflow exists.
+
+Not modeled here:
+
+- inventory funding and rebalancing cost,
+- bridge/transfer latency between independent legs,
+- MEV and adverse selection,
+- quote expiry between observation and submission,
+- partial fills or one-leg failure,
+- realized gas and final fill amounts,
+- capital cost and inventory drift.
+
+Do not call the displayed number “profit.” Re-quote against the intended wallet, simulate both legs, define a one-leg failure/unwind policy, and reconcile final fills before doing accounting.
 
 ## Commands
 
 | Command | Purpose |
 |---|---|
-| `scan` | Run one read-only price scan |
-| `watch` | Repeat scans at a configurable interval |
-| `tokens` | Show the default tokens and chains |
+| `bun run scan` | One quote screen; exact-qualify top candidates |
+| `bun run watch` | Repeat scans sequentially; never overlap in-flight scans |
+| `bun run markets` | Show the default asset/quote market and chains |
 
-Useful options:
+Useful flags:
 
 | Flag | Meaning | Default |
 |---|---|---|
-| `--min-spread <pct>` | Minimum gross price spread to report | `0.5` |
-| `--min-profit <pct>` | Deprecated compatibility alias for `--min-spread` | — |
-| `--interval <sec>` | Watch interval | `60` |
-| `--tokens <list>` | Comma-separated symbols | `ETH,USDC,USDT,WBTC` |
-| `--chains <list>` | Comma-separated chains | five defaults |
-| `--webhook <url>` | POST candidates to an HTTP(S) webhook | — |
+| `--min-edge <pct>` | Minimum conservative quoted edge | `0.5` |
+| `--notional <amount>` | Quote-token input for the buy leg | `100` |
+| `--assets <list>` | Comma-separated assets | `ETH` |
+| `--chains <list>` | Chain keys to compare | ETH/USDC-compatible EVM defaults |
+| `--max-candidates <n>` | First-pass candidates to exact-qualify | `3` |
+| `--interval <sec>` | Watch interval between scan starts | `60` |
+| `--webhook <url>` | HTTPS delivery for qualified candidates | — |
 
-## The Suwappu integration
+`watch` waits for a scan to finish before scheduling the next one. Slow upstream quotes therefore cannot create overlapping request storms.
 
-The example calls the current production price surface:
+## API usage and unit economics
 
-```http
-GET /v1/agent/prices?symbols=ETH&chain=base
-Authorization: Bearer suwappu_sk_...
-```
-
-`src/suwappu.ts` turns that response into a simple `getPrice(token, chain)` method. `src/scanner.ts` depends only on that interface, so you can reuse the scan logic with a mock, cache, or another Suwappu client.
-
-Why not call the published SDK here? The npm package is currently `@suwappu/sdk@0.4.0`, while the Suwappu source tree contains newer SDK work. Its older price helper targets the previous price request shape. This example uses the current REST endpoint so the code matches production today rather than claiming an unpublished SDK version.
-
-If you are building a larger app, start with the [Suwappu docs](https://docs.suwappu.bot) and the [SDK source](https://github.com/0xSoftBoi/suwappubot/tree/main/packages/sdk). For agent integrations, the hosted MCP endpoint is `https://api.suwappu.bot/mcp`.
-
-## What a “candidate” means
-
-For a token priced at $3,400 on one chain and $3,434 on another:
+Quotes are real API work. For `N` covered chains and `K` exact qualifications, one asset uses at most:
 
 ```text
-gross spread per unit = 3434 - 3400 = $34
-gross spread percent  = 34 / 3400 = 1%
+quote calls per scan = 2N + K
 ```
 
-That is a price discrepancy, not a $34 guaranteed profit. This scanner does not model:
+The default (`N=4`, `K<=3`) is at most **11 quote calls per scan per asset**. In Suwappu's current billing model, a quote is a one-credit operation when free-tier metering is enabled; paid/bypass tiers behave differently. Read the live values from `GET /v1/agent/billing` instead of baking a dollar assumption into your product.
 
-- swap price impact or slippage,
-- gas,
-- bridge or transfer costs and latency,
-- Suwappu/provider fees,
-- available liquidity or executable size,
-- stale quotes, MEV, or execution risk.
+This matters commercially. A monitor that polls every few seconds can spend more on data/quotes than a customer is worth. Price your product from measured API usage, alert/storage/infra cost, support, and payment fees—not from hypothetical trading returns. See [BUILDING_A_PRODUCT.md](BUILDING_A_PRODUCT.md) for the product and margin model.
 
-Always quote and simulate the actual route before treating a candidate as executable.
+## Webhook contract
 
-## Webhook payload
+Webhooks are emitted only when at least one candidate passes exact qualification. They are explicitly labeled read-only:
 
 ```json
 {
-  "timestamp": "2026-08-06T14:34:15.000Z",
-  "count": 1,
+  "schemaVersion": 1,
+  "type": "suwappu.arb.quote_candidate",
+  "mode": "read_only",
+  "quoteToken": "USDC",
+  "quoteAmount": 100,
   "opportunities": [
     {
-      "token": "ETH",
+      "asset": "ETH",
       "buyChain": "base",
       "sellChain": "arbitrum",
-      "spreadPct": 1,
-      "grossSpreadPerUnit": 34
+      "conservativeEdgeUsd": 0.83,
+      "conservativeEdgePct": 0.83,
+      "estimatedGasUsd": 0.08,
+      "reportedRouteFeesUsd": 1.6
     }
-  ]
+  ],
+  "assumptions": {
+    "prepositionedInventory": true,
+    "inventoryRebalancingModeled": false,
+    "executionPerformed": false
+  }
 }
 ```
 
-Webhook URLs must use HTTP(S); obvious localhost/private-IP targets are rejected.
+The CLI requires HTTPS, rejects obvious local/private literal targets, and treats a non-2xx response as a delivery failure. If you turn this example into a multi-tenant service, use an outbound allowlist/proxy and defend against DNS rebinding; string validation is not a full SSRF boundary.
 
-## Environment
+## How this stacks up against mature OSS
 
-| Variable | Required | Purpose |
-|---|---|---|
-| `SUWAPPU_API_KEY` | Yes | Suwappu API key |
-| `SUWAPPU_API_URL` | No | Override the API base URL for development |
+[Hummingbot's Arbitrage Executor](https://hummingbot.org/strategies/v2-strategies/executors/arbitrage-executor/) tracks orders and evaluates profitability with transaction costs before executing. Its [XEMM Executor](https://hummingbot.org/strategies/v2-strategies/executors/xemm-executor/) also manages balances, live order state, and changing profitability.
+
+This repository should not pretend to be that execution engine. Its value is narrower:
+
+| Capability | This repo | Mature execution framework |
+|---|---:|---:|
+| Suwappu-native executable quote screening | Yes | Different connectors |
+| Exact second-leg qualification | Yes | Yes |
+| Minimum-output + gas-cost guard | Yes | Yes / venue-specific |
+| Read-only safe default | Always | Configurable |
+| Order/fill lifecycle | No | Yes |
+| Inventory/rebalancing engine | No | Yes |
+| Backtesting / strategy evaluation | No | Usually separate or built in |
+
+Use this repo as a **Suwappu signal/product reference**. Use [Suwappu Flywheel](https://github.com/0xSoftBoi/suwappu-flywheel) for the broader replay → paper → live lifecycle, and graduate to a real stateful execution architecture before putting unattended capital behind an arb strategy.
+
+## Build an execution handoff, not a hidden trade button
+
+If a paid product eventually adds execution, keep this scanner as the observation layer:
+
+1. Persist the candidate and customer intent.
+2. Verify both-chain inventory and risk limits.
+3. Fetch **fresh wallet-bound quotes** for both legs.
+4. Simulate; require `would_execute=true` for each intended leg.
+5. Require application/user approval and define what happens if only one leg lands.
+6. Submit with durable idempotency keys.
+7. Reconcile both final outcomes before labeling the cycle complete or calculating realized P&L.
+8. Rebalance inventory as a separate economic action with its own costs.
+
+The Agent API quote/simulation/managed-execution boundaries are documented at [docs.suwappu.bot](https://docs.suwappu.bot).
+
+## Code map
+
+| File | Responsibility |
+|---|---|
+| `src/suwappu.ts` | Strict `POST /v1/agent/quote` adapter |
+| `src/scanner.ts` | Two-stage screening + exact qualification |
+| `src/reporter.ts` | Human output and read-only webhook schema |
+| `src/index.ts` | CLI, safe sequential watch loop |
+| `tests/` | Quote-contract and economic-logic regressions |
+
+The example uses the public REST quote contract directly. For a larger app, also evaluate the [Suwappu SDK source](https://github.com/0xSoftBoi/suwappubot/tree/main/packages/sdk) and hosted MCP at `https://api.suwappu.bot/mcp`; verify the package version you actually install instead of assuming unreleased source methods are on the registry.
 
 ## Develop
 
 ```bash
+bun install --frozen-lockfile
 bun run typecheck
 bun test
 ```
 
-The scan math is unit-tested without network calls.
+Tests use fake quote readers and mocked HTTP; they do not spend credits or touch funds.
 
 ## License
 
