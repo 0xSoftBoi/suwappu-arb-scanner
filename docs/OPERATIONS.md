@@ -46,7 +46,11 @@ worst-case calls = 2 × A × N + K <= --max-quote-calls
 
 The default budget is 100 calls/scan and simultaneous requests are independently capped at 8 by `--max-concurrent-quotes` (`1..32`). Asset groups are processed sequentially; exact qualification is sequential. The budget is a spend/request guard, not a claim about Suwappu pricing.
 
-`watch --interval 60` waits 60 seconds **after** a completed successful scan. Consecutive full scan failures back off to 1x, 2x, 4x, then 8x the base interval. There is no automatic in-scan retry that silently expands the quote budget.
+`watch --interval 60` waits 60 seconds **after** a completed successful scan. Consecutive full scan failures back off to 1x, 2x, 4x, then 8x the base interval. There is no automatic in-scan retry that silently expands the quote budget. The one exception costs nothing: a 429 is refused before any quote work, so the same request is asked again after `Retry-After`, at most twice, and never after a wait above 120 seconds.
+
+Requests are paced to the plan limit the API reports in `X-RateLimit-Limit` (30/minute until the first response). A `watch` process shares one rolling minute across its scans; separate `scan` processes do not know about each other and rely on the 429. Set `--max-quotes-per-minute` when other software uses the same key. While waiting, the process holds the monitor lock and prints one `Waiting …` line to stderr.
+
+A quote that expires before exact qualification counts as an error, so the scan is degraded and existing candidates stay active. If that recurs, the scan is larger than your per-minute limit.
 
 Before choosing production cadence, read live billing/rate-limit information from the Suwappu API and measure:
 

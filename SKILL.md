@@ -44,9 +44,10 @@ Return:
 - conservative minimum-output edge,
 - estimated gas plus separately reported route fees and coverage completeness,
 - quote expiry,
-- partial-coverage errors.
+- partial-coverage errors,
+- `warnings`: directions held back by 6-decimal rounding or a missing gas estimate (every Solana leg today).
 
-Honor the configured `--max-quote-calls` and `--max-concurrent-quotes` bounds. Do not bypass them to make a large scan fit.
+Honor the configured `--max-quote-calls` and `--max-concurrent-quotes` bounds. Do not bypass them to make a large scan fit. The scanner waits out the per-minute request limit by itself; do not add another retry loop.
 
 The candidate assumes pre-positioned inventory. Inventory rebalancing is not modeled.
 

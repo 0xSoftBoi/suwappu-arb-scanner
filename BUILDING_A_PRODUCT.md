@@ -131,7 +131,7 @@ API cost per scan
 
 With the default one asset, four chains, and three exact qualifications, that is at most 11 quote calls per scan. Actual work can be lower when coverage fails or no positive first-pass screen exists.
 
-`--max-quote-calls` now enforces that worst-case bound **before the first request**. `--max-concurrent-quotes` is a separate burst/rate-pressure control; the default is eight simultaneous quote requests. Do not raise either merely to make a large monitor configuration fit. Make the customer/plan economics justify the larger budget first.
+`--max-quote-calls` now enforces that worst-case bound **before the first request**. `--max-concurrent-quotes` is a separate burst/rate-pressure control; the default is eight simultaneous quote requests. `--max-quotes-per-minute` caps the rate below your plan's limit when several monitors share a key. Do not raise either merely to make a large monitor configuration fit. Make the customer/plan economics justify the larger budget first.
 
 Suwappu pricing/rate limits can change. Query `GET /v1/agent/billing` and honor live rate-limit headers instead of hardcoding a dollar cost or requests/minute into your business model. Paid/bypass tiers can have very different marginal call economics from a metered free-tier key.
 

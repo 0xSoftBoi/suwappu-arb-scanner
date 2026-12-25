@@ -4,7 +4,7 @@ Thanks for improving the Suwappu Arb Scanner. The product boundary is intentiona
 
 ## Development
 
-Requires Bun 1.3.14+.
+Requires Bun 1.4.5+.
 
 ```bash
 bun install --frozen-lockfile

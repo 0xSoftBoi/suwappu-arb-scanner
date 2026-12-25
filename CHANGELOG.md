@@ -2,6 +2,28 @@
 
 All notable changes to this repository are documented here.
 
+## 2.1.0 — 2026-12-25
+
+### Fixed
+
+- Solana quotes were always rejected, because the API names those tokens by display name; they are now verified by mint address;
+- an HTTP 429 failed the market at once; requests are now paced to the plan limit and `Retry-After` is honored;
+- sell quotes for tokens with 6 or fewer decimals were often rejected, because the API rounds the input down to a whole token unit;
+- a candidate whose quote expired before qualification was treated as gone; it now counts as degraded coverage, so its alert state is kept;
+- regression tests used a fixed date and would have started failing on 2027-01-15.
+
+### Added
+
+- `--max-quotes-per-minute`, and `warnings` in scan output for 6-decimal rounding and missing gas estimates.
+
+### Changed
+
+- an edge that does not survive the API's 6-decimal rounding is no longer promoted;
+- Bun 1.4.5+ is required; TypeScript 7.1.2, commander 15.1.0, chalk 6.0.1, ora 10.0.0. Stray extra command-line words are now an error;
+- Dependabot uses the `bun` ecosystem, so its pull requests keep `bun.lock` in step.
+
+Saved monitor state and config fingerprints are unchanged.
+
 ## 2.0.0 — 2026-08-07
 
 ### Added
