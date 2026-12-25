@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
+import { QuoteRateLimiter } from "../src/rate-limit.js";
 import { operationTimeoutMs, parseUsd, SuwappuQuoteReader } from "../src/suwappu.js";
 
 const originalFetch = globalThis.fetch;
@@ -103,6 +104,64 @@ describe("SuwappuQuoteReader", () => {
       const message = error instanceof Error ? error.message : String(error);
       expect(message).toBe("Suwappu quote API error 503");
       expect(message).not.toContain("credential-looking-upstream-body");
+    }
+  });
+
+  test("waits out a 429 and repeats the same request, then gives up after three refusals", async () => {
+    const bodies: string[] = [];
+    let refusals = 1;
+    globalThis.fetch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
+      bodies.push(String(init?.body));
+      return bodies.length <= refusals
+        ? new Response("{}", { status: 429, headers: { "Retry-After": "0" } })
+        : new Response(JSON.stringify(quoteResponse()), { status: 200 });
+    }) as typeof fetch;
+    const request = { fromToken: "USDC", toToken: "ETH", amount: 100, chain: "base" };
+    await new SuwappuQuoteReader("test", "https://api.test").getQuote(request);
+    expect(bodies).toEqual([bodies[0], bodies[0]]);
+
+    bodies.length = 0;
+    refusals = 9;
+    await expect(
+      new SuwappuQuoteReader("test", "https://api.test").getQuote(request),
+    ).rejects.toThrow("rate limited");
+    expect(bodies).toHaveLength(3);
+  });
+
+  test("checks a Solana quote by mint address, not by its display name", async () => {
+    const usdc = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v";
+    const sol = "So11111111111111111111111111111111111111112";
+    const reply = (mint: string) => {
+      globalThis.fetch = (async () =>
+        new Response(JSON.stringify(quoteResponse({
+          from_token: { symbol: "USD Coin", address: usdc, decimals: 6 },
+          to_token: { symbol: "Solana", address: mint, decimals: 9 },
+        })), { status: 200 })) as unknown as typeof fetch;
+    };
+    const reader = new SuwappuQuoteReader("test", "https://api.test");
+    const request = { fromToken: "USDC", toToken: "SOL", amount: 100, chain: "solana" };
+    reply(sol);
+    expect((await reader.getQuote(request)).toToken).toBe("SOL");
+    reply(usdc);
+    await expect(reader.getQuote(request)).rejects.toThrow("did not match request");
+  });
+
+  test("never sends the API key in the clear", () => {
+    expect(() => new SuwappuQuoteReader("test", "http://api.test")).toThrow("must use HTTPS");
+    expect(() => new SuwappuQuoteReader("test", "http://127.0.0.1:3000")).not.toThrow();
+  });
+
+  test("a wall-clock step does not stall request pacing", async () => {
+    const waits: number[] = [];
+    const limiter = new QuoteRateLimiter(1, (waitMs) => waits.push(waitMs));
+    const realNow = Date.now;
+    try {
+      await limiter.acquire();
+      Date.now = () => realNow() - 3_600_000;
+      void limiter.acquire();
+      expect(waits[0]).toBeLessThanOrEqual(60_500);
+    } finally {
+      Date.now = realNow;
     }
   });
 
