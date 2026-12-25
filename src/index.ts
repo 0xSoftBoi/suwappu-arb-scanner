@@ -143,6 +143,8 @@ async function runScan(
   const alertCooldownSeconds = nonNegativeNumber(opts.alertCooldown, 900, "--alert-cooldown");
   if (alertCooldownSeconds > 86_400) throw new Error("--alert-cooldown must be <= 86400 seconds");
 
+  // Wait before taking the lock: a watch stopped while idle must not leave it behind.
+  await limiter.waitForRoom(maximumQuoteCalls(scannerConfig));
   await withMonitorLock(async () => {
     const reader = new SuwappuQuoteReader(runtime.apiKey, undefined, undefined, undefined, limiter);
     const spinner = opts.json ? undefined : ora(
@@ -151,7 +153,6 @@ async function runScan(
 
     let result: Awaited<ReturnType<typeof scanQuotes>>;
     try {
-      await limiter.waitForRoom(maximumQuoteCalls(scannerConfig));
       result = await scanQuotes(scannerConfig, reader);
     } finally {
       spinner?.stop();

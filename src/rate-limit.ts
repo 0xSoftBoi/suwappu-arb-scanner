@@ -23,6 +23,7 @@ export function retryAfterMs(value: string | null, now: number): number {
 }
 
 export class QuoteRateLimiter {
+  // Times come from the monotonic clock: a wall-clock step must not stall a scan.
   private sentAt: number[] = [];
   private planLimit: number | undefined;
   private pausedUntil = 0;
@@ -61,7 +62,7 @@ export class QuoteRateLimiter {
 
   private async wait(count: number, take: boolean): Promise<void> {
     while (true) {
-      const now = Date.now();
+      const now = performance.now();
       if (this.pausedUntil - now > MAX_RETRY_AFTER_MS) {
         throw new Error(
           `Suwappu quote not sent: rate limited for ${Math.ceil((this.pausedUntil - now) / 1_000)}s`,
@@ -92,6 +93,6 @@ export class QuoteRateLimiter {
   }
 
   pauseFor(durationMs: number): void {
-    this.pausedUntil = Math.max(this.pausedUntil, Date.now() + durationMs);
+    this.pausedUntil = Math.max(this.pausedUntil, performance.now() + durationMs);
   }
 }
