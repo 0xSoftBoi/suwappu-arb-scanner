@@ -48,7 +48,7 @@ The default budget is 100 calls/scan and simultaneous requests are independently
 
 `watch --interval 60` waits 60 seconds **after** a completed successful scan. Consecutive full scan failures back off to 1x, 2x, 4x, then 8x the base interval. There is no automatic in-scan retry that silently expands the quote budget. The one exception costs nothing: a 429 is refused before any quote work, so the same request is asked again after `Retry-After`, at most twice, and never after a wait above 120 seconds.
 
-Requests are paced to the plan limit the API reports in `X-RateLimit-Limit` (30/minute until the first response). A `watch` process shares one rolling minute across its scans; separate `scan` processes do not know about each other and rely on the 429. Set `--max-quotes-per-minute` when other software uses the same key. While waiting, the process holds the monitor lock and prints one `Waiting …` line to stderr.
+Requests are paced to the plan limit the API reports in `X-RateLimit-Limit` (30/minute until the first response). A `watch` process shares one rolling minute across its scans; separate `scan` processes do not know about each other and rely on the 429. Set `--max-quotes-per-minute` when other software uses the same key. While waiting, the process prints one `Waiting …` line to stderr. Between scans it does not hold the monitor lock; a wait in the middle of a scan does.
 
 A quote that expires before exact qualification counts as an error, so the scan is degraded and existing candidates stay active. If that recurs, the scan is larger than your per-minute limit.
 
@@ -67,7 +67,7 @@ Never use quoted customer edge as builder revenue.
 
 Set `SUWAPPU_API_EVENTS=1` for stderr events containing only operation, outcome, duration, and HTTP status when present. Those events intentionally omit API keys, token/chain/notional configuration, quote IDs, bodies, and error text.
 
-Do not point `SUWAPPU_API_URL` at an untrusted service. If staging and production use different API origins, use separate state directories and credentials.
+Do not point `SUWAPPU_API_URL` at an untrusted service: every quote sends it the API key. It must use HTTPS, except on localhost. If staging and production use different API origins, use separate state directories and credentials.
 
 ## Webhook boundary
 

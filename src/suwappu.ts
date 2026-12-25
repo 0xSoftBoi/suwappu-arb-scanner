@@ -126,6 +126,14 @@ function inputTolerance(amount: number, token: unknown): number {
   return Math.max(1e-9, amount * 1e-9, Math.min(unit * 1.01, amount * 1e-3));
 }
 
+/** Every quote carries the API key, so it never travels in the clear. */
+function requirePrivateTransport(baseUrl: string): void {
+  const { protocol, hostname } = new URL(baseUrl);
+  if (protocol !== "https:" && !["localhost", "127.0.0.1", "[::1]"].includes(hostname)) {
+    throw new Error("SUWAPPU_API_URL must use HTTPS (HTTP is allowed only for localhost)");
+  }
+}
+
 export class SuwappuQuoteReader implements QuoteReader {
   private readonly baseUrl: string;
 
@@ -137,6 +145,7 @@ export class SuwappuQuoteReader implements QuoteReader {
     private readonly limiter = new QuoteRateLimiter(),
   ) {
     this.baseUrl = baseUrl.replace(/\/$/, "");
+    requirePrivateTransport(this.baseUrl);
     if (!Number.isFinite(timeoutMs) || timeoutMs < 100 || timeoutMs > 30_000) {
       throw new Error("Quote timeout must be between 100 and 30000 milliseconds");
     }

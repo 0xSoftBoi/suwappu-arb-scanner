@@ -18,6 +18,7 @@ All notable changes to this repository are documented here.
 
 ### Changed
 
+- `SUWAPPU_API_URL` must use HTTPS, except on localhost, because every quote carries the API key;
 - an edge that does not survive the API's 6-decimal rounding is no longer promoted;
 - Bun 1.4.5+ is required; TypeScript 7.1.2, commander 15.1.0, chalk 6.0.1, ora 10.0.0. Stray extra command-line words are now an error;
 - Dependabot uses the `bun` ecosystem, so its pull requests keep `bun.lock` in step.
