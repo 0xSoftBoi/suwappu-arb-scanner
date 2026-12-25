@@ -18,6 +18,14 @@ export interface ScanError {
   message: string;
 }
 
+/** A caveat about the evidence. Unlike an error, it does not mean coverage was lost. */
+export interface ScanWarning {
+  asset: string;
+  chain: string;
+  code: "output_rounding" | "gas_estimate_missing";
+  message: string;
+}
+
 export interface ScreenCandidate {
   asset: string;
   buyChain: string;
@@ -59,7 +67,13 @@ export interface ScanResult {
   screened: ScreenCandidate[];
   opportunities: QualifiedOpportunity[];
   errors: ScanError[];
+  warnings: ScanWarning[];
 }
+
+const MIN_QUOTE_TTL_MS = 5_000;
+// The API prints output amounts with 6 decimals, whatever the token's own.
+const OUTPUT_ROUNDING_ERROR = 0.5e-6;
+const ROUNDING_WARNING_FLOOR_PCT = 0.01;
 
 interface ChainQuotes {
   chain: string;
@@ -73,6 +87,11 @@ interface InternalScreen extends ScreenCandidate {
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
+}
+
+/** How far 6-decimal rounding alone can move this amount, in percent. */
+function roundingErrorPct(amount: number): number {
+  return (OUTPUT_ROUNDING_ERROR / amount) * 100;
 }
 
 function median(values: number[]): number {
@@ -102,6 +121,13 @@ async function mapWithConcurrency<T, R>(
   const workerCount = Math.min(concurrency, values.length);
   await Promise.all(Array.from({ length: workerCount }, () => worker()));
   return results;
+}
+
+/** Worst case for one scan: a buy and a sell probe per market, then K exact quotes. */
+export function maximumQuoteCalls(
+  config: Pick<ScannerConfig, "assets" | "chains" | "maxCandidates">,
+): number {
+  return config.assets.length * config.chains.length * 2 + config.maxCandidates;
 }
 
 function normalizeConfig(config: ScannerConfig): ScannerConfig {
@@ -140,7 +166,7 @@ function normalizeConfig(config: ScannerConfig): ScannerConfig {
   ) {
     throw new Error("maxConcurrentQuotes must be an integer from 1 to 32");
   }
-  const predictedMaximum = assets.length * chains.length * 2 + config.maxCandidates;
+  const predictedMaximum = maximumQuoteCalls({ ...config, assets, chains });
   if (predictedMaximum > config.maxQuoteCalls) {
     throw new Error(
       `Configured scan can request up to ${predictedMaximum} quotes, exceeding maxQuoteCalls=${config.maxQuoteCalls}`,
@@ -155,6 +181,7 @@ async function scanAsset(
   config: ScannerConfig,
   reader: QuoteReader,
   errors: ScanError[],
+  warnings: ScanWarning[],
 ): Promise<{ screens: InternalScreen[]; quoteRequests: number; covered: number }> {
   let quoteRequests = 0;
 
@@ -182,6 +209,17 @@ async function scanAsset(
     (value): value is { chain: string; buy: RouteQuote } => value !== null,
   );
   if (buys.length < 2) return { screens: [], quoteRequests, covered: 0 };
+
+  const coarsest = buys.reduce((a, b) => (b.buy.amountOutMin < a.buy.amountOutMin ? b : a));
+  const roundingPct = roundingErrorPct(coarsest.buy.amountOutMin);
+  if (roundingPct >= Math.max(config.minEdgePct / 10, ROUNDING_WARNING_FLOOR_PCT)) {
+    warnings.push({
+      asset,
+      chain: coarsest.chain,
+      code: "output_rounding",
+      message: `6-decimal rounding can move this quote by up to ${roundingPct.toFixed(3)}%; use a larger notional`,
+    });
+  }
 
   // Use one common, notional-sized asset amount for the cheap first-pass sell
   // matrix. Exact qualification below re-quotes the winning sell leg with the
@@ -278,12 +316,19 @@ async function qualify(
   };
 }
 
+function requireLiveQuote(expiresAtMs: number): void {
+  if (expiresAtMs <= Date.now() + MIN_QUOTE_TTL_MS) {
+    throw new Error("quote expired before it could be qualified; scan fewer markets per minute");
+  }
+}
+
 export async function scanQuotes(
   input: ScannerConfig,
   reader: QuoteReader,
 ): Promise<ScanResult> {
   const config = normalizeConfig(input);
   const errors: ScanError[] = [];
+  const warnings: ScanWarning[] = [];
   const allScreens: InternalScreen[] = [];
   let quoteRequests = 0;
   let marketsCovered = 0;
@@ -291,7 +336,7 @@ export async function scanQuotes(
 
   // Run assets sequentially to keep each burst bounded by the chain count.
   for (const asset of config.assets) {
-    const result = await scanAsset(asset, config, reader, errors);
+    const result = await scanAsset(asset, config, reader, errors, warnings);
     allScreens.push(...result.screens);
     quoteRequests += result.quoteRequests;
     marketsCovered += result.covered;
@@ -302,16 +347,27 @@ export async function scanQuotes(
   const opportunities: QualifiedOpportunity[] = [];
 
   for (const screen of allScreens.slice(0, config.maxCandidates)) {
-    quoteRequests += 1;
     try {
+      // A rate-limited scan can outlive its first-pass quotes. That is missing
+      // evidence, not proof that the candidate disappeared.
+      requireLiveQuote(screen.buy.expiresAtMs);
+      quoteRequests += 1;
       const opportunity = await qualify(screen, config, reader);
-      if (
-        opportunity.gasEstimateComplete &&
-        opportunity.expiresAtMs > Date.now() + 5_000 &&
-        opportunity.conservativeEdgePct >= config.minEdgePct
-      ) {
-        opportunities.push(opportunity);
+      const roundingPct = roundingErrorPct(opportunity.buyMinimumAsset)
+        + roundingErrorPct(opportunity.sellMinimumQuote);
+      // Require the edge to survive the API's own rounding before promoting it.
+      if (opportunity.conservativeEdgePct - roundingPct < config.minEdgePct) continue;
+      requireLiveQuote(opportunity.expiresAtMs);
+      if (!opportunity.gasEstimateComplete) {
+        warnings.push({
+          asset: screen.asset,
+          chain: `${screen.buyChain}->${screen.sellChain}`,
+          code: "gas_estimate_missing",
+          message: "cleared the threshold before gas, but a leg has no gas estimate; not promoted",
+        });
+        continue;
       }
+      opportunities.push(opportunity);
     } catch (error) {
       errors.push({
         asset: screen.asset,
@@ -341,5 +397,6 @@ export async function scanQuotes(
     screened: allScreens.slice(0, config.maxCandidates).map(({ buy: _buy, ...screen }) => screen),
     opportunities,
     errors,
+    warnings,
   };
 }

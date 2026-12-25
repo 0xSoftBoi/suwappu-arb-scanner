@@ -26,6 +26,7 @@ function result(): ScanResult {
     screened: [],
     opportunities: [],
     errors: [],
+    warnings: [],
   };
 }
 

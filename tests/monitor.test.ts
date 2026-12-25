@@ -85,6 +85,7 @@ function result(
     screened: [],
     opportunities,
     errors,
+    warnings: [],
   };
 }
 

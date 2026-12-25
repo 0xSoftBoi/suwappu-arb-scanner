@@ -2,7 +2,8 @@ import { describe, expect, test } from "bun:test";
 import { scanQuotes, type ScannerConfig } from "../src/scanner.js";
 import type { QuoteReader, QuoteRequest, RouteQuote } from "../src/suwappu.js";
 
-const NOW = 1_800_000_000_000;
+// Quotes are checked against the real clock, so a fixed date would expire.
+const NOW = Date.now();
 
 function routeQuote(
   request: QuoteRequest,

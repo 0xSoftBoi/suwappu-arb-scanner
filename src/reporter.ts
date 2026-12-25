@@ -153,6 +153,10 @@ export function consoleReport(result: ScanResult): void {
     }
   }
 
+  for (const warning of result.warnings) {
+    console.log(chalk.yellow(`Note: ${warning.asset}/${warning.chain}: ${warning.message}`));
+  }
+
   console.log(
     chalk.dim(
       "Read-only screen only. It assumes pre-positioned inventory and does not model inventory rebalancing, bridge latency, MEV, partial fills, or final execution. Re-quote and simulate before any trade.",

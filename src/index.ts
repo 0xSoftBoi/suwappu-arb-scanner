@@ -3,7 +3,7 @@ import { Command } from "commander";
 import chalk from "chalk";
 import ora from "ora";
 import { loadConfig } from "./config.js";
-import { scanQuotes, type ScannerConfig } from "./scanner.js";
+import { maximumQuoteCalls, scanQuotes, type ScannerConfig } from "./scanner.js";
 import { consoleReport, webhookReport, validateWebhookUrl } from "./reporter.js";
 import {
   listScanHistory,
@@ -12,6 +12,7 @@ import {
   withMonitorLock,
 } from "./monitor.js";
 import { DEFAULT_ASSETS, DEFAULT_CHAINS, DEFAULT_QUOTE_TOKEN } from "./tokens.js";
+import { QuoteRateLimiter } from "./rate-limit.js";
 import { SuwappuQuoteReader } from "./suwappu.js";
 
 interface ScanOptions {
@@ -25,6 +26,7 @@ interface ScanOptions {
   maxCandidates?: string;
   maxQuoteCalls?: string;
   maxConcurrentQuotes?: string;
+  maxQuotesPerMinute?: string;
   alertCooldown?: string;
   webhook?: string;
   json?: boolean;
@@ -36,7 +38,7 @@ const program = new Command();
 program
   .name("suwappu-arb")
   .description("Stateful, read-only cross-chain opportunity monitoring with Suwappu quotes")
-  .version("2.0.0");
+  .version("2.1.0");
 
 function csv(value: string | undefined, fallback: string[]): string[] {
   if (!value) return fallback;
@@ -101,6 +103,16 @@ function buildScannerConfig(opts: ScanOptions): ScannerConfig {
   };
 }
 
+// One limiter per process: watch scans share the same rolling minute.
+function buildRateLimiter(opts: ScanOptions): QuoteRateLimiter {
+  const cap = opts.maxQuotesPerMinute === undefined
+    ? undefined
+    : boundedInteger(opts.maxQuotesPerMinute, 0, "--max-quotes-per-minute", 1, 10_000);
+  return new QuoteRateLimiter(cap, (waitMs) => {
+    console.error(chalk.dim(`Waiting ${Math.ceil(waitMs / 1_000)}s for the Suwappu request limit...`));
+  });
+}
+
 function addScanOptions(command: Command): Command {
   return command
     .option("--min-edge <pct>", "Minimum conservative quoted edge %", "0.5")
@@ -113,13 +125,18 @@ function addScanOptions(command: Command): Command {
     .option("--max-candidates <n>", "Exact-qualify at most N first-pass candidates", "3")
     .option("--max-quote-calls <n>", "Fail before scanning if the worst-case quote count exceeds N", "100")
     .option("--max-concurrent-quotes <n>", "Bound simultaneous Suwappu quote requests", "8")
+    .option("--max-quotes-per-minute <n>", "Pace quote requests below your plan's limit (default: the limit the API reports, 30 until known)")
     .option("--alert-cooldown <seconds>", "Re-alert an active candidate after this many seconds; 0 means transitions only", "900")
     .option("--webhook <url>", "HTTPS webhook for newly active/cooldown-qualified candidates")
     .option("--json", "emit a machine-readable scan record", false)
     .option("--fail-on-degraded", "exit non-zero when any quote request fails", false);
 }
 
-async function runScan(opts: ScanOptions, webhookFailureIsFatal: boolean): Promise<void> {
+async function runScan(
+  opts: ScanOptions,
+  limiter: QuoteRateLimiter,
+  webhookFailureIsFatal: boolean,
+): Promise<void> {
   if (opts.webhook) validateWebhookUrl(opts.webhook);
   const runtime = loadConfig();
   const scannerConfig = buildScannerConfig(opts);
@@ -127,13 +144,14 @@ async function runScan(opts: ScanOptions, webhookFailureIsFatal: boolean): Promi
   if (alertCooldownSeconds > 86_400) throw new Error("--alert-cooldown must be <= 86400 seconds");
 
   await withMonitorLock(async () => {
-    const reader = new SuwappuQuoteReader(runtime.apiKey);
+    const reader = new SuwappuQuoteReader(runtime.apiKey, undefined, undefined, undefined, limiter);
     const spinner = opts.json ? undefined : ora(
       `Quoting ${scannerConfig.assets.length} asset(s) across ${scannerConfig.chains.length} chains...`,
     ).start();
 
     let result: Awaited<ReturnType<typeof scanQuotes>>;
     try {
+      await limiter.waitForRoom(maximumQuoteCalls(scannerConfig));
       result = await scanQuotes(scannerConfig, reader);
     } finally {
       spinner?.stop();
@@ -189,7 +207,7 @@ async function runScan(opts: ScanOptions, webhookFailureIsFatal: boolean): Promi
 addScanOptions(
   program.command("scan").description("Run one read-only quote screen and exact-qualify top candidates"),
 ).action(async (opts: ScanOptions) => {
-  await runScan(opts, true);
+  await runScan(opts, buildRateLimiter(opts), true);
 });
 
 addScanOptions(
@@ -198,6 +216,7 @@ addScanOptions(
   .option("--interval <seconds>", "Base cooldown after each completed scan", "60")
   .action(async (opts: ScanOptions & { interval?: string }) => {
     const intervalSeconds = positiveNumber(opts.interval, 60, "--interval");
+    const limiter = buildRateLimiter(opts);
 
     console.log(chalk.bold("Arb Scanner — Watch Mode"));
     console.log(`  Interval: ${intervalSeconds}s`);
@@ -206,7 +225,7 @@ addScanOptions(
     let consecutiveFailures = 0;
     while (true) {
       try {
-        await runScan(opts, false);
+        await runScan(opts, limiter, false);
         consecutiveFailures = 0;
       } catch (error) {
         consecutiveFailures += 1;
